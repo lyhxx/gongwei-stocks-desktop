@@ -10,10 +10,12 @@ const rendererHtml = read('src/renderer/index.html');
 const floatHtml = read('src/float/float.html');
 const chartHtml = read('src/chart/chart.html');
 const alertHtml = read('src/alert/alert.html');
+const settingsHtml = read('src/settings/index.html');
 const appJs = read('src/renderer/app.js');
 const floatJs = read('src/float/float.js');
 const chartJs = read('src/chart/chart.js');
 const alertJs = read('src/alert/alert.js');
+const settingsJs = read('src/settings/settings.js');
 const preload = read('src/preload.js');
 const mainJs = read('src/main.js');
 const chromeJs = read('src/shared/chrome.js');
@@ -44,10 +46,11 @@ checkDom('renderer', rendererHtml, appJs);
 checkDom('float', floatHtml, floatJs);
 checkDom('chart', chartHtml, chartJs);
 checkDom('alert', alertHtml, alertJs);
+checkDom('settings', settingsHtml, settingsJs);
 
 // preload 暴露面 ↔ 业务代码调用面
 const exposed = new Set([...preload.matchAll(/^\s{2}([a-zA-Z]\w*):/gm)].map((m) => m[1]));
-for (const [label, js] of [['renderer', appJs], ['float', floatJs], ['chart', chartJs], ['alert', alertJs], ['chrome', chromeJs]]) {
+for (const [label, js] of [['renderer', appJs], ['float', floatJs], ['chart', chartJs], ['alert', alertJs], ['settings', settingsJs], ['chrome', chromeJs]]) {
   for (const m of js.matchAll(/window\.gongwei\.([a-zA-Z]\w*)/g)) {
     if (!exposed.has(m[1])) problems.push(`${label} 使用了未暴露的 window.gongwei.${m[1]}`);
   }
@@ -120,6 +123,56 @@ if (/body\.framed\s*\{[^}]*padding/.test(chromeCss)) {
 // 浮窗右键要给自己的一套菜单，而不是系统默认菜单
 if (!/floatWin\.webContents\.on\('context-menu'/.test(mainJs) || !/function showFloatMenu\(/.test(mainJs)) {
   problems.push('浮窗右键菜单未实现（应拦截 context-menu 并弹出自己的菜单）');
+}
+
+// ---------- 原生菜单 / 浮窗热键（两个真实 bug 的守卫） ----------
+// 右键拖动区（-webkit-app-region: drag）在 Windows 上会被当成标题栏，弹出
+// 「还原 / 移动 / 最小化」之类的系统菜单。必须用 system-context-menu 吃掉。
+if (!/on\('system-context-menu'[\s\S]{0,200}preventDefault\(\)/.test(mainJs)) {
+  problems.push('main.js 未屏蔽 system-context-menu：右键拖动区会弹出 Windows 原生系统菜单');
+}
+// 1 处定义 + 主窗口 / 浮窗 / K线 / 提醒 / 设置 5 处调用
+if ((mainJs.match(/blockSystemMenu\(/g) || []).length < 6) {
+  problems.push('五个窗口都要调用 blockSystemMenu()，否则右键仍会弹原生系统菜单');
+}
+// 浮窗不可最小化：skipTaskbar 下最小化等于丢失（没有任务栏入口可点回来）。
+// 注意「显示桌面」的 ShowWindow(SW_MINIMIZE) 不受这个开关约束，所以还要 restore() 兜底
+const floatBlock = (mainJs.match(/floatWin = new BrowserWindow\(\{([\s\S]*?)\n  \}\);/)) || [null, ''];
+if (!/minimizable:\s*false/.test(floatBlock[1])) {
+  problems.push('浮窗必须设 minimizable:false（skipTaskbar 下最小化就等于丢了）');
+}
+if (!/isMinimized\(\)\)\s*floatWin\.restore\(\)/.test(mainJs)) {
+  problems.push('显示浮窗前要先 floatWin.restore()，别依赖 showInactive() 对最小化窗口的行为');
+}
+// 热键必须读设置（settings.floating.hotkey 在 schema 里存在，写死就等于它是死的）
+if (!/settings\.floating[\s\S]{0,40}hotkey/.test(mainJs)) {
+  problems.push('浮窗热键应读 settings.floating.hotkey，不要硬编码');
+}
+// 注册失败不能静默：要留原因并能让用户看见
+if (!/hotkeyAccel\s*=/.test(mainJs) || !/被其它程序占用/.test(mainJs)) {
+  problems.push('全局热键注册失败要留痕（检查 globalShortcut.register 返回值并给出原因）');
+}
+
+// 设置必须是独立窗口：主窗口只有 420px 宽，五组设置塞进去只能滚动，而且
+// 「整屏遮罩 + 居中弹窗」正是网页感的来源
+if (!/loadFile\(path\.join\(__dirname, 'settings', 'index\.html'\)\)/.test(mainJs)) {
+  problems.push('设置应为独立窗口（src/settings/index.html），不要退回主窗口里的居中弹窗');
+}
+// 主窗口不允许再注册设置弹窗那一套（否则会双份实现，改一处漏一处）
+if (/id="btnSaveSettings"/.test(appJs) || /function fillSettings/.test(appJs)) {
+  problems.push('主窗口不应再实现设置表单（已搬到 settings 窗口）');
+}
+// 设置窗口必须即时生效：不允许再有「保存」按钮（需求明确要求去掉）
+if (/btnApply|保存设置|set-foot|btnCloseSettings/.test(settingsHtml)) {
+  problems.push('设置窗口不应有底部按钮条（保存 / 关闭）：改动即时生效，关闭走标题栏');
+}
+
+// Windows 通知的应用名来自 AppUserModelID：不设就是 electron.app.Electron
+if (!/setAppUserModelId\(/.test(mainJs)) {
+  problems.push('main.js 未设置 AppUserModelId：Windows 通知会显示 electron.app.Electron');
+}
+if (!/DisplayName/.test(mainJs)) {
+  problems.push('main.js 未在 HKCU 登记 AUMID 显示名：开发态/绿色版通知仍显示成 AUMID');
 }
 
 // 请求必须走 common/http.js 统一出口，否则换成 net.fetch 后代理会失效

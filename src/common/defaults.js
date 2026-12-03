@@ -27,6 +27,10 @@ function defaultSettings() {
       refreshIntervalSeconds: 3,
       // 只在 A 股交易时段请求：收盘/午休/周末/节假日不打接口，收盘后补一次快照
       marketHoursOnly: true,
+      // 价格跳动时闪一下底色（行情软件的习惯）；嫌吵可以在设置里关掉
+      tickFlash: true,
+      // 主窗口上次的位置与大小；null = 用默认尺寸居中打开
+      windowBounds: null,
       colors: { up: '#d92d20', down: '#079455' },
     },
     alerts: {
@@ -44,7 +48,9 @@ function defaultSettings() {
       opacity: 88,
       width: 250,
       position: 'bottom-right',
-      hotkey: 'Ctrl+Shift+M',
+      // Electron accelerator；空字符串表示关掉这个快捷键。
+      // 用 CommandOrControl 而不是 Ctrl，语义更准（Windows 上等价）
+      hotkey: 'CommandOrControl+Shift+M',
       escapeToHideEnabled: true,
     },
     network: {

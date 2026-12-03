@@ -6,8 +6,9 @@ let saveTimer = null;
 
 const $ = (id) => document.getElementById(id);
 
+let themePreview = null; // 设置窗口里的主题预览（不落盘）
 function applyTheme() {
-  const t = (state && state.settings && state.settings.main && state.settings.main.theme) || 'system';
+  const t = themePreview || (state && state.settings && state.settings.main && state.settings.main.theme) || 'system';
   const dark = t === 'dark' || (t !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 }
@@ -101,6 +102,7 @@ async function boot() {
 
   window.gongwei.onStore((s) => { state = s; applyTheme(); });
   window.gongwei.onAlertUpdate((s) => { if (s) { stock = s; fill(); } });
+  window.gongwei.onThemePreview((t) => { themePreview = t || null; applyTheme(); });
 }
 
 boot();

@@ -11,7 +11,7 @@
 <body class="framed">
 <div class="win">
 
-  <!-- 标题栏：自绘，负责拖动窗口 + 窗口按钮 -->
+  <!-- 标题栏：自绘，32px，模仿 Win11 标题栏（拖动区 + caption 按钮） -->
   <header class="win-title">
     <div class="title-left">
       <span class="live-dot idle" id="btnStatusDot" role="button" tabindex="0" title="查看诊断"></span>
@@ -22,12 +22,18 @@
       <span class="title-sub" id="breadth"></span>
     </div>
     <div class="title-right">
-      <button id="btnRefresh" class="icon-btn" title="立即刷新">刷新</button>
-      <button id="btnFloat" class="icon-btn" title="显示/隐藏浮窗 Ctrl+Shift+M">浮窗</button>
+      <button id="btnRefresh" class="icon-btn" title="立即刷新（F5）">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.6v3h-3"/></svg>
+      </button>
+      <button id="btnFloat" class="icon-btn" title="显示 / 隐藏浮窗（Ctrl+Shift+M）">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1"/><line x1="2" y1="6" x2="14" y2="6"/><line x1="5" y1="9" x2="9" y2="9"/></svg>
+      </button>
       <div class="more-wrap">
-        <button id="btnMore" class="icon-btn" title="更多操作">⋯</button>
+        <button id="btnMore" class="icon-btn" title="更多">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="8" r="1" fill="currentColor" stroke="none"/></svg>
+        </button>
         <div id="moreMenu" class="more-menu" hidden>
-          <button id="btnOpenSettings">设置</button>
+          <button id="btnOpenSettings">设置…</button>
           <button id="btnGoSelftest">接口自检</button>
           <button id="btnCheckUpdate">检查更新</button>
         </div>
@@ -45,21 +51,27 @@
 
   <!-- 整页只有这一个滚动容器：避免自选里再套一层滚动条 -->
   <div class="app-body">
-    <section class="panel">
+    <section class="panel panel-indices">
       <div class="section-head">
-        <h2>指数 <button id="btnIndicesManage" class="link-btn" title="选择显示哪些指数">管理</button></h2>
+        <h2>指数</h2>
+        <div class="head-tools">
+          <button id="btnIndicesManage" class="link-btn" title="选择显示哪些指数">选择…</button>
+        </div>
       </div>
       <div id="indices" class="indices-grid"></div>
       <div id="indicesManage" class="indices-manage" hidden></div>
     </section>
 
-    <section class="panel">
+    <section class="panel panel-stocks">
       <div class="section-head">
         <h2>自选 <span id="stockCount"></span></h2>
         <div class="search-inline">
-          <input id="kw" placeholder="加自选：代码/名称/拼音" autocomplete="off" />
+          <input id="kw" placeholder="代码 / 名称 / 拼音" autocomplete="off" />
           <div id="suggest" class="suggest" hidden></div>
         </div>
+      </div>
+      <div id="stocksHead" class="wthead">
+        <span></span><span class="wl">名称 / 代码</span><span>现价</span><span>涨跌</span><span>涨跌%</span><span></span>
       </div>
       <div id="stocks"></div>
     </section>
@@ -73,7 +85,7 @@
   </footer>
 </div>
 
-<!-- 8 向缩放手柄：放在 .win 之外，落在四周的透明边距上 -->
+<!-- 8 向缩放手柄：压在内容最外圈 -->
 <div class="win-resize" data-resize="n"></div>
 <div class="win-resize" data-resize="s"></div>
 <div class="win-resize" data-resize="w"></div>

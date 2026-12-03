@@ -10,6 +10,11 @@ function fmt(n, d = 2) {
   return Number(n).toFixed(d);
 }
 
+// 值没变就别碰 DOM：给 textContent 赋相同字符串也会替换文本节点，白白触发一次重绘
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
 function quoteOf(stockId) {
   return market.stockQuotes.find((q) => q.stockId === stockId)
     || market.indexQuotes.find((q) => q.stockId === stockId);
@@ -22,16 +27,38 @@ function typeLabel(item) {
   if (t === 'fund') return /^(16\d{4}|(?:501|502|506)\d{3})$/.test(item.code) ? 'LOF' : 'ETF';
   if (t === 'bond') return '债';
   if (t === 'board') return '板';
+  if (t === 'futures') return '期';
+  if (t === 'spot') return '现';
   if (t === 'index') return '指';
   if (item.market === 'HK') return '港';
   if (item.market === 'US') return '美';
+  if (item.market === 'KR') return '韩';
+  if (item.market === 'GLOBAL') return '外';
   return '';
 }
 
 // 价格小数位：优先用行情给的精度（东财 f59），否则按品种兜底
 function fmtQuotePrice(q, fallback = 2) {
   if (!q || !q.ok || !Number.isFinite(q.latestPrice)) return '--';
+  // decimals === null：期货这类精度不固定的品种，按接口给的原样显示（3082 / 783.7），不补零
+  if (q.decimals === null) return String(q.latestPrice);
   return q.latestPrice.toFixed(Number.isInteger(q.decimals) ? q.decimals : fallback);
+}
+
+// 涨跌配色：涨红、跌绿、平盘中性（0.00% 标红会误导，A 股软件也是灰的）
+function pctTone(pct, hasQ) {
+  if (!hasQ) return 'pct-flat';
+  if (pct > 0) return 'pct-up';
+  if (pct < 0) return 'pct-down';
+  return 'pct-flat';
+}
+
+// 涨跌额：新浪/腾讯通道偶尔没有该字段，缺就显示 '--' 而不是 NaN
+function fmtChangeAmount(q) {
+  if (!q || !q.ok || !Number.isFinite(q.changeAmount)) return '--';
+  if (q.decimals === null) return `${q.changeAmount >= 0 ? '+' : ''}${q.changeAmount}`;
+  const d = Number.isInteger(q.decimals) ? q.decimals : 2;
+  return `${q.changeAmount >= 0 ? '+' : ''}${q.changeAmount.toFixed(d)}`;
 }
 
 async function boot() {
@@ -51,7 +78,6 @@ async function boot() {
       .then((s) => { if (s) { session = s; renderStatus(); renderSessionPill(); } })
       .catch(() => { /* 忽略 */ });
   }
-  window.gongwei.onOpenSettings(() => openSettings());
   window.gongwei.onAlert((p) => {
     const channels = state.settings.alerts.channels || [];
     if (channels.includes('sound')) beep();
@@ -69,7 +95,7 @@ async function boot() {
     if (!$('moreMenu').hidden && !$('moreMenu').contains(e.target)) $('moreMenu').hidden = true;
   });
   const closeMore = () => { $('moreMenu').hidden = true; };
-  $('btnOpenSettings').onclick = () => { closeMore(); openSettings(); };
+  $('btnOpenSettings').onclick = () => { closeMore(); window.gongwei.openSettings(); };
   $('btnGoSelftest').onclick = () => { closeMore(); openSelftest(); };
   $('btnCheckUpdate').onclick = () => { closeMore(); checkUpdate(); };
   $('modalClose').onclick = closeModal;
@@ -96,19 +122,26 @@ async function boot() {
   });
   $('kw').addEventListener('blur', () => { setTimeout(() => closeSuggest(), 150); });
   $('btnIndicesManage').onclick = toggleIndicesManage;
+  bindListInteractions();
   applyTheme();
   if (window.matchMedia) {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   }
-  fillSettings();
+  // 设置窗口里切主题 → 主窗口实时跟随（保存前只是预览）
+  window.gongwei.onThemePreview((t) => { themePreview = t || null; applyTheme(); });
 }
 
 // 主题：system 跟随系统，light/dark 强制（深色最适合摸鱼）
-function effectiveTheme() {
-  const t = state && state.settings.main.theme;
+// themePreview 是设置窗口里切主题时的临时值（不落盘）—— 四个窗口要一起变，
+// 否则「切了深色只有设置窗口变」看起来像坏了。
+let themePreview = null;
+function resolveTheme(t) {
   if (t === 'dark') return 'dark';
   if (t === 'light') return 'light';
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+function effectiveTheme() {
+  return resolveTheme(themePreview || (state && state.settings.main.theme));
 }
 function applyTheme() {
   document.documentElement.dataset.theme = effectiveTheme();
@@ -189,7 +222,6 @@ function renderAll() {
   renderStatus();
   renderSessionPill();
   renderBreadth();
-  fillSettings();
   // 注意：管理面板只在打开/勾选时手动画，不跟随轮询重绘（否则复选框每 3 秒重建，点不开也关不上）
 }
 
@@ -212,7 +244,28 @@ function renderBreadth() {
     if (!q || !q.ok || !Number.isFinite(q.changePercent)) continue;
     if (q.changePercent >= 0) up += 1; else down += 1;
   }
-  el.textContent = (up + down) ? `涨${up} 跌${down}` : '';
+  setText(el, (up + down) ? `涨${up} 跌${down}` : '');
+}
+
+// 上一轮显示的价格：用来判断「这一下是涨还是跌」
+const lastPriceById = new Map();
+
+function tickFlashOn() {
+  if (!state || !state.settings || !state.settings.main) return false;
+  if (state.settings.main.tickFlash === false) return false;
+  // 系统开了「减少动态效果」就别闪
+  return !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+// 数字变了才闪：加类 → 强制回流重启动画 → 到点摘掉
+function flashTick(el, up) {
+  if (!el || !tickFlashOn()) return;
+  const cls = up ? 'tick-up' : 'tick-down';
+  el.classList.remove('tick-up', 'tick-down');
+  void el.offsetWidth;
+  el.classList.add(cls);
+  clearTimeout(el._tickT);
+  el._tickT = setTimeout(() => el.classList.remove(cls), 480);
 }
 
 function updateStocksQuotes() {
@@ -224,12 +277,25 @@ function updateStocksQuotes() {
     const hasQ = q && q.ok;
     const pct = hasQ ? q.changePercent : 0;
     const priceEl = el.querySelector('.price');
+    const chgEl = el.querySelector('.chg');
     const pillEl = el.querySelector('.pill');
-    if (priceEl) priceEl.textContent = fmtQuotePrice(q);
+    if (priceEl) {
+      const prev = lastPriceById.get(s.id);
+      const now = q && q.ok ? q.latestPrice : NaN;
+      if (Number.isFinite(prev) && Number.isFinite(now) && now !== prev) flashTick(priceEl, now > prev);
+      if (Number.isFinite(now)) lastPriceById.set(s.id, now);
+      setText(priceEl, fmtQuotePrice(q));
+    }
+    if (chgEl) {
+      setText(chgEl, fmtChangeAmount(q));
+      const c = q && q.ok ? q.changeAmount : NaN;
+      chgEl.classList.toggle('up', Number.isFinite(c) && c > 0);
+      chgEl.classList.toggle('down', Number.isFinite(c) && c < 0);
+    }
     if (pillEl) {
-      pillEl.textContent = hasQ ? `${pct >= 0 ? '+' : ''}${fmt(pct)}%` : '--';
-      pillEl.classList.toggle('pct-up', pct >= 0);
-      pillEl.classList.toggle('pct-down', pct < 0);
+      setText(pillEl, hasQ ? `${pct > 0 ? '+' : ''}${fmt(pct)}%` : '--');
+      const tone = `pill ${pctTone(pct, hasQ)}`;
+      if (pillEl.className !== tone) pillEl.className = tone;
     }
   }
 }
@@ -244,8 +310,12 @@ function updateIndicesValues() {
     const up = q.changePercent >= 0;
     const priceEl = card.querySelector('.idx-price');
     const chgEl = card.querySelector('.idx-chg');
-    if (priceEl) priceEl.textContent = fmt(q.latestPrice);
-    if (chgEl) chgEl.innerHTML = `<span>${q.changeAmount >= 0 ? '+' : ''}${fmt(q.changeAmount)}</span><i>|</i><span class="${up ? 'pct-up' : 'pct-down'}">${q.changePercent >= 0 ? '+' : ''}${fmt(q.changePercent)}%</span>`;
+    if (priceEl) setText(priceEl, q.decimals === null ? String(q.latestPrice) : fmt(q.latestPrice, Number.isInteger(q.decimals) ? q.decimals : 2));
+    if (chgEl) {
+      setText(chgEl, `${q.changePercent > 0 ? '+' : ''}${fmt(q.changePercent)}%`);
+      chgEl.classList.toggle('pct-up', up);
+      chgEl.classList.toggle('pct-down', !up);
+    }
   });
 }
 
@@ -265,7 +335,14 @@ function renderStatus(text) {
   // 非交易时段直接标出来，用户就知道"数据不动是正常的"，而不是以为软件坏了
   const stopped = session && session.label && !session.trading;
   const sessionText = stopped ? ` · ${escapeHtml(session.label)}` : '';
-  el.innerHTML = `更新 ${t} · ${escapeHtml(market.source || 'none')}${sessionText} · 共${state.stocks.length}只`;
+  // 状态栏每 2 秒都会「变」一次（时钟），整块 innerHTML 重建会让整条栏抖一下；
+  // 这里只建一次结构，之后只改真正变化的那个文本
+  if (!el.querySelector('#segTime')) {
+    el.innerHTML = '<span class="seg" id="segTime"></span><span class="seg" id="segSource"></span><span class="seg" id="segCount"></span>';
+  }
+  setText(el.querySelector('#segTime'), `更新 ${t}`);
+  setText(el.querySelector('#segSource'), `${market.source || 'none'}${stopped ? ` · ${session.label}` : ''}`);
+  setText(el.querySelector('#segCount'), `共${state.stocks.length}只`);
   // 有异常再挂一个黄色小喇叭，更醒目
   if (nErr) {
     const horn = document.createElement('button');
@@ -284,7 +361,7 @@ function renderSessionPill() {
   const pill = $('sessionPill');
   if (!pill) return;
   const label = session && session.label ? session.label : '--';
-  pill.textContent = label;
+  setText(pill, label);
   const trading = !!(session && session.trading);
   const err = (market.errors || []).length > 0;
   pill.className = `pill-session ${trading ? (err ? 'warn' : 'live') : 'rest'}`;
@@ -294,6 +371,7 @@ function renderSessionPill() {
     if (session.cn) parts.push(`A股：${session.cn.label}`);
     if (session.hk) parts.push(`港股：${session.hk.label}`);
     if (session.us) parts.push(`美股：${session.us.label}`);
+    if (session.kr) parts.push(`韩股：${session.kr.label}`);
     pill.title = parts.join('\n');
   }
 }
@@ -322,10 +400,13 @@ async function showDiagnose() {
     toast(`诊断失败：${e.message}`);
     return;
   }
-  const errs = (d.errors && d.errors.length ? d.errors : ['各通道暂无报错'])
-    .map((e) => `<div class="diag-err">${escapeHtml(e)}</div>`).join('');
+  // 没有报错时别套"警告"样式，否则看着像出了问题
+  const errs = d.errors && d.errors.length
+    ? d.errors.map((e) => `<div class="diag-err">${escapeHtml(e)}</div>`).join('')
+    : '<div class="diag-ok">各通道暂无报错</div>';
   const hint = diagnoseHint(d);
   const px = d.proxy || {};
+  const hk = d.hotkey || {};
   const pxMode = { system: '跟随系统', direct: '不使用', manual: '手动' }[px.mode] || px.mode || '-';
   openModal('诊断', '', `
     <div class="diag-row"><span>行情来源</span><strong>${escapeHtml(d.source || 'none')}</strong></div>
@@ -333,6 +414,8 @@ async function showDiagnose() {
     <div class="diag-row"><span>自选数量</span><strong>${d.stockCount}只</strong></div>
     <div class="diag-row"><span>代理模式</span><strong>${escapeHtml(pxMode)}</strong></div>
     <div class="diag-row"><span>实际走向</span><strong>${escapeHtml(px.resolved || '未知')}</strong></div>
+    <div class="diag-row"><span>浮窗快捷键</span><strong>${escapeHtml(hk.disabled ? '已关闭' : `${String(hk.accelerator || '-').replace(/CommandOrControl/g, 'Ctrl')}${hk.registered ? '（已注册）' : '（未注册）'}`)}</strong></div>
+    ${hk.error ? `<div class="diag-err">${escapeHtml(hk.error)}</div>` : ''}
     ${px.error ? `<div class="diag-err">代理配置有问题：${escapeHtml(px.error)}</div>` : ''}
     <div class="diag-errs">${errs}</div>
     ${hint ? `<p class="hint diag-hint">${escapeHtml(hint)}</p>` : ''}
@@ -364,140 +447,6 @@ function closeModal() {
   document.body.classList.remove('modal-open');
 }
 
-function openSettings() {
-  openModal('设置', 'settings', `
-    <div class="set-group">
-      <div class="set-title">外观</div>
-      <div class="set-row">
-        <span class="set-label">主题</span>
-        <select id="setTheme">
-          <option value="system">跟随系统</option>
-          <option value="light">浅色</option>
-          <option value="dark">深色（摸鱼）</option>
-        </select>
-      </div>
-      <div class="set-row">
-        <span class="set-label">浮窗透明度</span>
-        <span class="set-ctl"><input id="setOpacity" type="number" min="30" max="100" step="1" /><i class="set-unit">%</i></span>
-      </div>
-    </div>
-
-    <div class="set-group">
-      <div class="set-title">行情</div>
-      <div class="set-row">
-        <span class="set-label">刷新间隔</span>
-        <span class="set-ctl"><input id="setInterval" type="number" min="2" max="60" step="1" /><i class="set-unit">秒</i></span>
-      </div>
-      <div class="set-row">
-        <span class="set-label">仅交易时段请求</span>
-        <label class="switch"><input id="setMarketHours" type="checkbox" /><span class="track"></span></label>
-      </div>
-      <p class="hint" id="marketHoursHint"></p>
-    </div>
-
-    <div class="set-group">
-      <div class="set-title">浮窗</div>
-      <div class="set-row">
-        <span class="set-label">显示浮窗</span>
-        <label class="switch"><input id="setFloatEnabled" type="checkbox" /><span class="track"></span></label>
-      </div>
-      <div class="set-row">
-        <span class="set-label">浮窗显示指数</span>
-        <label class="switch"><input id="setFloatIndices" type="checkbox" /><span class="track"></span></label>
-      </div>
-    </div>
-
-    <div class="set-group">
-      <div class="set-title">提醒通道</div>
-      <div class="set-row">
-        <span class="set-label">桌面通知</span>
-        <label class="switch"><input id="setNotify" type="checkbox" /><span class="track"></span></label>
-      </div>
-      <div class="set-row">
-        <span class="set-label">声音提醒</span>
-        <label class="switch"><input id="setSound" type="checkbox" /><span class="track"></span></label>
-      </div>
-      <div class="set-actions">
-        <button id="btnTestSound">试听声音</button>
-        <button id="btnTestNotify">发条通知</button>
-      </div>
-    </div>
-
-    <div class="set-group">
-      <div class="set-title">网络代理</div>
-      <div class="set-row">
-        <span class="set-label">模式</span>
-        <select id="setProxyMode">
-          <option value="system">跟随系统</option>
-          <option value="direct">不使用</option>
-          <option value="manual">手动指定</option>
-        </select>
-      </div>
-      <div class="set-row" id="proxyUrlRow">
-        <span class="set-label">代理地址</span>
-        <input id="setProxyUrl" type="text" placeholder="http://127.0.0.1:7890" />
-      </div>
-      <p class="hint" id="proxyHint"></p>
-      <div class="set-actions">
-        <button id="btnTestProxy">测试连通性</button>
-        <span class="test-result" id="proxyTestResult"></span>
-      </div>
-    </div>
-
-    <div class="set-footer">
-      <button id="btnSaveSettings" class="primary">保存设置</button>
-    </div>`);
-  fillSettings(true);
-  const syncProxyRow = () => {
-    const mode = $('setProxyMode').value;
-    $('proxyUrlRow').hidden = mode !== 'manual';
-    $('proxyHint').textContent = mode === 'manual'
-      ? '填代理软件里的 HTTP / SOCKS5 地址，例如 127.0.0.1:7890，保存后立即生效'
-      : (mode === 'system'
-        ? '自动使用 Windows 系统代理与 PAC，代理软件开着时一般选这个'
-        : '直连，不走任何代理');
-  };
-  $('setProxyMode').onchange = () => { syncProxyRow(); $('proxyTestResult').textContent = ''; };
-  syncProxyRow();
-  const syncMarketHoursHint = () => {
-    $('marketHoursHint').textContent = $('setMarketHours').checked
-      ? '只在 09:15–11:30、13:00–15:00 请求，收盘后补抓一次最终价；午休/周末/节假日不发请求'
-      : '全天按间隔请求（休市时数据不会变，只是多耗流量）';
-  };
-  $('setMarketHours').onchange = syncMarketHoursHint;
-  syncMarketHoursHint();
-  $('btnTestSound').onclick = () => beep();
-  $('btnTestNotify').onclick = async () => {
-    const r = await window.gongwei.testNotify();
-    toast(r && r.ok === false ? (r.message || '通知发送失败') : '通知已发送，看看右下角', 3000);
-  };
-  $('btnTestProxy').onclick = async () => {
-    const btn = $('btnTestProxy');
-    const box = $('proxyTestResult');
-    btn.disabled = true;
-    box.className = 'test-result';
-    box.textContent = '测试中…';
-    try {
-      const r = await window.gongwei.testProxy();
-      const pass = r.results.filter((x) => x.ok).length;
-      const tone = pass === r.results.length ? 'ok' : (pass ? 'warn' : 'bad');
-      box.className = `test-result ${tone}`;
-      box.innerHTML = `<strong>${pass}/${r.results.length} 通</strong>`
-        + r.results.map((x) => `<span class="probe-chip ${x.ok ? 'ok' : 'bad'}" title="${escapeHtml(x.detail)}">${escapeHtml(x.name)} ${x.ok ? x.ms + 'ms' : '✗'}</span>`).join('')
-        + `<em>${escapeHtml(r.proxy.resolved)}</em>`;
-    } catch (e) {
-      box.className = 'test-result bad';
-      box.textContent = `测试失败：${e.message}`;
-    } finally {
-      btn.disabled = false;
-    }
-  };
-  $('btnSaveSettings').onclick = async () => {
-    const { proxyError } = await saveSettings();
-    closeModal();
-    toast(proxyError ? `代理未生效：${proxyError}` : '设置已保存', proxyError ? 5000 : 2200);
-  };
-}
 function openSelftest() {
   openModal('接口自检', 'selftest', `
     <p class="hint">在你本机实测每条行情/搜索接口，通不通、慢不慢一目了然。没数据时先跑这个。</p>
@@ -768,7 +717,7 @@ function toast(msg, ms = 2200) {
 
 function renderStocks() {
   const box = $('stocks');
-  $('stockCount').textContent = `(${state.stocks.length})`;
+  $('stockCount').textContent = state.stocks.length ? String(state.stocks.length) : '';
   if (!state.stocks.length) {
     box.innerHTML = '<div class="empty">还没有自选<br/>上面输入代码 / 名称 / 拼音缩写，回车添加</div>';
     return;
@@ -781,29 +730,128 @@ function renderStocks() {
     const q = quoteOf(s.id);
     const hasQ = q && q.ok;
     const pct = hasQ ? q.changePercent : 0;
-    const up = pct >= 0;
     const a = s.alert || {};
     const div = document.createElement('div');
-    div.className = 'stock compact';
+    // 一行式网格行：与 #stocksHead 共用同一套列宽（见 styles.css 的 .wthead/.stock 规则）
+    div.className = 'stock srow';
     div.setAttribute('data-stock', s.id);
     div.setAttribute('data-drag-id', s.id);
     const tl = typeLabel(s);
     div.innerHTML = `
-      <div class="srow">
         <span class="drag-handle" title="按住任意位置拖动可排序">⠿</span>
-        <span class="name" title="${escapeHtml(s.code)}">${escapeHtml(s.name)}<small>${escapeHtml(s.code)}</small>${tl ? `<i class="type-badge">${tl}</i>` : ''}</span>
+        <span class="name" title="${escapeHtml(s.code)}"><b class="nt">${escapeHtml(s.name)}</b><small>${escapeHtml(s.code)}</small>${tl ? `<i class="type-badge">${tl}</i>` : ''}</span>
         <span class="price">${fmtQuotePrice(q)}</span>
-        <span class="pill ${up ? 'pct-up' : 'pct-down'}">${hasQ ? `${pct >= 0 ? '+' : ''}${fmt(pct)}%` : '--'}</span>
+        <span class="chg ${hasQ && Number.isFinite(q.changeAmount) ? (q.changeAmount > 0 ? 'up' : (q.changeAmount < 0 ? 'down' : '')) : ''}">${fmtChangeAmount(q)}</span>
+        <span class="pill ${pctTone(pct, hasQ)}">${hasQ ? `${pct > 0 ? '+' : ''}${fmt(pct)}%` : '--'}</span>
         <span class="row-actions">
           <button class="icon-btn chart" data-act="chart" title="查看K线 / 分时">${CHART_ICON}</button>
           <button class="icon-btn bell ${!a.enabled ? 'off' : 'on'}" data-act="bell" title="${bellLabel(a)}">${!a.enabled ? BELL_OFF : BELL_ON}</button>
-        </span>
-      </div>`;
+        </span>`;
     // 图标统一靠右；铃铛打开「价格提醒」独立窗口，行内不再展开配置
     div.querySelector('[data-act="chart"]').onclick = () => window.gongwei.openChart(s);
     div.querySelector('[data-act="bell"]').onclick = () => window.gongwei.openAlert(s);
     attachDrag(div);
     box.appendChild(div);
+  });
+  // 列表重建后把选中态补回去（否则键盘选中一次、行情一刷新就丢了）
+  if (selId) selectRow(selId, { scroll: false });
+}
+
+// ---------- 选中态 / 键盘操作 / 右键菜单 ----------
+// 桌面软件的列表应当能键盘上下走、Enter 打开、Del 删除、右键出菜单。
+let selId = null;
+
+function selectRow(id, opts = {}) {
+  selId = id || null;
+  document.querySelectorAll('#stocks .stock').forEach((el) => {
+    const on = !!id && el.getAttribute('data-stock') === id;
+    el.classList.toggle('sel', on);
+    if (on && opts.scroll !== false && el.scrollIntoView) {
+      try { el.scrollIntoView({ block: 'nearest' }); } catch { /* 忽略 */ }
+    }
+  });
+}
+
+function selectedStock() {
+  return (state && state.stocks || []).find((s) => s.id === selId) || null;
+}
+
+function moveSelection(delta) {
+  const rows = [...document.querySelectorAll('#stocks .stock')];
+  if (!rows.length) return;
+  const cur = rows.findIndex((el) => el.getAttribute('data-stock') === selId);
+  let next = cur < 0 ? (delta > 0 ? 0 : rows.length - 1) : cur + delta;
+  next = Math.max(0, Math.min(rows.length - 1, next));
+  selectRow(rows[next].getAttribute('data-stock'));
+}
+
+async function removeStock(s) {
+  if (!s) return;
+  try {
+    await window.gongwei.removeStock(s.id);
+    if (selId === s.id) selId = null;
+    state = await window.gongwei.getStore();
+    renderAll();
+    toast(`已移除 ${s.name}`, 1800);
+  } catch (e) {
+    toast(`移除失败：${e.message}`, 3000);
+  }
+}
+
+function bindListInteractions() {
+  // 单击选中行（点图标/按钮时不动选中态）
+  $('stocks').addEventListener('click', (e) => {
+    if (e.target.closest('button')) return;
+    const row = e.target.closest('.stock[data-stock]');
+    if (row) selectRow(row.getAttribute('data-stock'), { scroll: false });
+  });
+
+  // 右键：交给主进程弹原生菜单（比自绘菜单更像软件，也能用键盘操作）
+  $('stocks').addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('.stock[data-stock]');
+    if (!row) return;
+    e.preventDefault();
+    selectRow(row.getAttribute('data-stock'), { scroll: false });
+    window.gongwei.stockMenu(row.getAttribute('data-stock'));
+  });
+  $('indices').addEventListener('contextmenu', (e) => {
+    const card = e.target.closest('.idx-card[data-drag-id]');
+    if (!card) return;
+    e.preventDefault();
+    window.gongwei.indexMenu(card.getAttribute('data-drag-id'));
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) || '';
+    const inField = /INPUT|TEXTAREA|SELECT/.test(tag);
+    if (e.key === 'F5') { e.preventDefault(); window.gongwei.refreshMarket(); return; }
+    if (e.ctrlKey && (e.key === 'f' || e.key === 'F')) {
+      e.preventDefault();
+      $('kw').focus();
+      $('kw').select();
+      return;
+    }
+    if (inField) return;
+    // 弹窗（诊断/自检/更新）打开时，方向键/Enter 不应该动背后的列表
+    if (!$('modalOverlay').hidden) return;
+    if (e.target && e.target.closest && e.target.closest('button')) return;
+    if (!state || !(state.stocks || []).length) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveSelection(1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); return; }
+    if (e.key === 'Enter' && selId) {
+      const s = selectedStock();
+      if (s) { e.preventDefault(); window.gongwei.openChart(s); }
+      return;
+    }
+    if (e.key === 'Delete' && selId) {
+      e.preventDefault();
+      removeStock(selectedStock());
+      return;
+    }
+    if (e.key === 'Escape' && selId) {
+      selId = null;
+      selectRow(null);
+    }
   });
 }
 
@@ -843,11 +891,9 @@ function renderIndices() {
     card.setAttribute('data-index', stockId);
     card.setAttribute('data-drag-id', id);
     card.title = '按住拖动可调整指数顺序';
-    card.innerHTML = `<div class="idx-name">${escapeHtml(name)}</div>
-      <div class="idx-price">${ok ? fmt(q.latestPrice) : '--'}</div>
-      <div class="idx-chg">${ok
-        ? `<span>${chg >= 0 ? '+' : ''}${fmt(chg)}</span><i>|</i><span class="${up ? 'pct-up' : 'pct-down'}">${pct >= 0 ? '+' : ''}${fmt(pct)}%</span>`
-        : '<span>--</span>'}</div>`;
+    card.innerHTML = `<span class="idx-name">${escapeHtml(name)}</span>
+      <span class="idx-price">${ok ? fmt(q.latestPrice, Number.isInteger(q.decimals) ? q.decimals : 2) : '--'}</span>
+      <span class="idx-chg ${ok ? (up ? 'pct-up' : 'pct-down') : ''}">${ok ? `${pct >= 0 ? '+' : ''}${fmt(pct)}%` : '--'}</span>`;
     attachDrag(card);
     box.appendChild(card);
   }
@@ -871,7 +917,10 @@ function closeSuggest() {
 const EXCHANGE_NAMES = {
   SH: '沪', SZ: '深', BJ: '京',
   HKEX: '港股', HK: '港股', OTHER_US: '美股',
-  BOARD: '板块',
+  BOARD: '板块', KRX: '韩国', GLOBAL: '全球',
+  SHFE: '上期所', DCE: '大商所', CZCE: '郑商所', CFFEX: '中金所', GFEX: '广期所', INE: '上期能源',
+  COMEX: 'COMEX', NYMEX: 'NYMEX', CBOT: 'CBOT', IPE: 'IPE',
+  SGE: '上金所', FORPM: '伦敦金', HKPM: '港伦敦',
 };
 function exchangeLabel(item) {
   const raw = (item && item.exchange) || '';
@@ -902,7 +951,24 @@ async function pickSuggest(i) {
     closeSuggest();
     renderAll();
     toast(`已添加 ${it.name}（${it.code}）`);
-  } catch (e) { toast(e.message, 3000); }
+  } catch (e) {
+    const msg = String(e.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '');
+    toast(msg, 3000);
+  }
+}
+
+// ipcRenderer.invoke 的 reject 会被包一层 "Error invoking remote method 'search': Error: ..."，
+// 里面还有腾讯/东财/新浪/雪球逐条结果 —— 这些是排查用的，不该糊到用户脸上。
+function describeSearchError(err, kw) {
+  const raw = String((err && err.message) || '')
+    .replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')
+    .replace(/^Error:\s*/, '');
+  console.warn('[search]', raw);
+  // 只要有一路「成功连上但 0 条」，就说明网络通、只是没这个名字；
+  // 全部都是「失败」才归到网络问题（新浪/雪球长期不可用，别把它们算成没结果）
+  const reached = /0\s*条/.test(raw);
+  if (reached) return `没搜到「${kw}」：换个名称/拼音，或直接输入代码（600519 / 00700 / 122.XAU）`;
+  return '搜索失败：网络或行情接口暂时不通，点标题栏左侧圆点可看诊断';
 }
 
 async function doSearch() {
@@ -923,7 +989,7 @@ async function doSearch() {
   } catch (e) {
     if (mySeq !== searchSeq) return;
     closeSuggest();
-    toast(`搜索失败：${e.message}`, 4000);
+    toast(describeSearchError(e, kw), 4200);
   }
 }
 
@@ -941,51 +1007,6 @@ function onSuggestKey(e) {
   } else if (e.key === 'Escape') {
     closeSuggest();
   }
-}
-
-function fillSettings(force) {
-  if (!state || !$('setTheme')) return;
-  // 弹窗打开时不回填，避免轮询刷新冲掉用户正在填的值（打开瞬间 force 回填一次除外）
-  if (!force && !$('modalOverlay').hidden) return;
-  $('setTheme').value = state.settings.main.theme || 'system';
-  $('setInterval').value = state.settings.main.refreshIntervalSeconds;
-  $('setOpacity').value = state.settings.floating.opacity;
-  $('setFloatEnabled').checked = !!state.settings.floating.enabled;
-  if ($('setFloatIndices')) $('setFloatIndices').checked = state.settings.indices.floatingVisible !== false;
-  if ($('setMarketHours')) $('setMarketHours').checked = state.settings.main.marketHoursOnly !== false;
-  $('setNotify').checked = (state.settings.alerts.channels || []).includes('notify');
-  $('setSound').checked = (state.settings.alerts.channels || []).includes('sound');
-  const net = state.settings.network || {};
-  if ($('setProxyMode')) $('setProxyMode').value = net.proxyMode || 'system';
-  if ($('setProxyUrl')) $('setProxyUrl').value = net.proxyUrl || '';
-}
-
-async function saveSettings() {
-  const channels = [];
-  if ($('setNotify').checked) channels.push('notify');
-  if ($('setSound').checked) channels.push('sound');
-  await window.gongwei.updateSettings({
-    main: {
-      theme: $('setTheme').value || 'system',
-      refreshIntervalSeconds: Math.max(2, Number($('setInterval').value) || 3),
-      marketHoursOnly: $('setMarketHours') ? $('setMarketHours').checked : true,
-    },
-    floating: {
-      opacity: Number($('setOpacity').value) || 88,
-      enabled: $('setFloatEnabled').checked,
-    },
-    indices: { floatingVisible: $('setFloatIndices') ? $('setFloatIndices').checked : true },
-    alerts: { channels },
-    network: {
-      proxyMode: $('setProxyMode') ? $('setProxyMode').value : 'system',
-      proxyUrl: $('setProxyUrl') ? $('setProxyUrl').value.trim() : '',
-    },
-  });
-  state = await window.gongwei.getStore();
-  // 代理配置错误时主进程会退回直连并记录原因，返回给调用方决定怎么提示
-  const proxyError = await window.gongwei.applyProxy().then((s) => (s && s.error) || '').catch(() => '');
-  renderAll();
-  return { proxyError };
 }
 
 function beep() {

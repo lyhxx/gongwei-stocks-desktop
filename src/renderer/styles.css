@@ -1,183 +1,233 @@
 /* 工位看盘 - 主窗口样式
  *
- * 风格：深色监控面板 —— 深底、紧凑行、等宽数字、克制的描边。
- * 主题变量与基础控件在 ../shared/theme.css，这里只放主界面独有的部分。
+ * 基调：Windows 11 原生工具。层级靠发丝线，不靠圆角卡片；
+ * 自选是「表头 + 固定列网格行」，指数是两列紧凑文本行。
+ * 主题变量与基础控件在 ../shared/theme.css。
  */
+
+/* 表格列宽：把手 / 名称 / 现价 / 涨跌额 / 涨跌% / 操作 */
+.wthead, .stock.srow { grid-template-columns: 14px minmax(0, 1fr) 76px 64px 56px 48px; }
 
 /* ---------- 布局骨架 ---------- */
 .app-body {
   flex: 1; min-height: 0;
   overflow-y: auto; overflow-x: hidden;   /* 全页唯一滚动容器 */
-  padding: 10px 10px 12px;
-  display: flex; flex-direction: column; gap: 10px;
+  display: flex; flex-direction: column;
+  background: var(--bg);
 }
 
+/* 区块：平铺 + 底部发丝线，不再是圆角卡片 */
 .panel {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 9px 10px 10px;
   flex: none;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
 }
 
-/* ---------- 分组标题 ---------- */
+/* ---------- 区块标题：24px 灰条，像属性页的分组标题 ---------- */
 .section-head {
   display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; margin-bottom: 8px;
+  gap: 8px; height: 24px; padding: 0 8px 0 10px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line-soft);
 }
 h2 {
-  margin: 0; font-size: 12px; font-weight: 700;
-  display: flex; align-items: center; gap: 6px;
+  margin: 0; font-size: 11px; font-weight: 600;
   color: var(--muted); letter-spacing: .3px;
 }
-h2::before {
-  content: ""; width: 3px; height: 11px; border-radius: 2px;
-  background: var(--accent);
-}
-#stockCount { color: var(--dim); font-weight: 600; }
+#stockCount { color: var(--dim); font-weight: 500; }
+.head-tools { display: flex; align-items: center; gap: 8px; }
 .link-btn {
   border: none; background: none; color: var(--accent);
-  padding: 2px 5px; font-size: 11px; border-radius: 5px;
+  padding: 1px 4px; font-size: 11px; border-radius: 2px;
 }
 .link-btn:hover { background: var(--accent-soft); }
 
-.empty { color: var(--dim); font-size: 12px; text-align: center; padding: 16px 0; line-height: 1.8; }
+.empty { color: var(--dim); font-size: 11.5px; text-align: center; padding: 26px 0; line-height: 1.9; }
 .hint { color: var(--muted); font-size: 11px; margin: 0 0 8px; line-height: 1.6; }
 
-/* ---------- 指数卡片 ---------- */
+/* ---------- 指数：两列紧凑行 ---------- */
 .indices-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
-  gap: 6px;
+  grid-template-columns: 1fr 1fr;
 }
 .indices-grid:empty { display: none; }
 .idx-card {
   min-width: 0;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: var(--panel-2);
-  border: 1px solid var(--line-soft);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px; align-items: baseline;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line-soft);
   cursor: grab;
-  transition: background-color .14s ease, border-color .14s ease;
 }
-.idx-card:hover { background: var(--panel-3); border-color: var(--line); }
+.idx-card:nth-child(odd) { border-right: 1px solid var(--line-soft); }
+.idx-card:hover { background: var(--panel-2); }
 .idx-name {
-  font-size: 10px; color: var(--muted);
+  font-size: 11px; color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.idx-price { font-size: 13px; font-weight: 700; margin-top: 1px; letter-spacing: -.2px; }
-.idx-chg { font-size: 10px; color: var(--dim); margin-top: 1px; display: flex; gap: 3px; align-items: center; }
-.idx-chg i { font-style: normal; opacity: .45; }
+.idx-price { font-size: 12px; font-weight: 600; text-align: right; }
+.idx-chg {
+  font-size: 11px; font-weight: 600; text-align: right; min-width: 54px;
+}
 
 /* 指数管理面板 */
 .indices-manage {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-  gap: 4px 8px;
-  margin-top: 9px; padding-top: 9px;
-  border-top: 1px dashed var(--line);
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 2px 8px;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--bg);
 }
 .indices-manage[hidden] { display: none; }
 .indices-manage label {
   display: flex; align-items: center; gap: 5px;
   font-size: 11px; color: var(--muted); cursor: pointer;
+  padding: 1px 0;
 }
 .indices-manage input { accent-color: var(--accent); }
 
-/* ---------- 自选列表 ---------- */
-#stocks { display: flex; flex-direction: column; gap: 1px; }
-.stock { border-radius: 7px; }
-.stock:hover { background: var(--panel-2); }
-.stock.dragging { opacity: .55; background: var(--accent-soft); }
-
-.srow {
-  display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto auto auto;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 4px 5px 2px;
+/* ---------- 自选表：表头 + 固定列网格行 ---------- */
+.wthead {
+  display: grid; align-items: center;
+  height: 22px;
+  padding: 0 8px 0 10px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  font-size: 10.5px; color: var(--dim);
+  text-align: right;
+  /* 自选一多就要滚动：列名必须一直钉在顶部，否则滚两行就对不上列了 */
+  position: sticky; top: 0; z-index: 4;
 }
-.drag-handle { color: var(--dim); cursor: grab; font-size: 12px; line-height: 1; user-select: none; }
+.wthead span:nth-child(2) { text-align: left; }
+
+#stocks { display: block; }
+.stock.srow {
+  display: grid; align-items: center;
+  height: 24px;
+  padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--line-soft);
+  text-align: right;
+  cursor: default;
+}
+#stocks .stock:nth-child(even) { background: var(--row-alt); }
+.stock:hover { background: var(--panel-2) !important; }
+.stock.sel { background: var(--accent-soft) !important; box-shadow: inset 2px 0 0 var(--accent); }
+.stock.dragging { opacity: .5; background: var(--accent-soft) !important; }
+
+.drag-handle {
+  color: var(--dim); cursor: grab; font-size: 11px; line-height: 1;
+  user-select: none; text-align: left;
+}
 .stock:hover .drag-handle { color: var(--muted); }
+/* 名称过长时只截断名字本身，代码与 ETF/债/港 徽标不能被裁掉 */
 .name {
-  min-width: 0; display: flex; align-items: baseline; gap: 5px;
-  font-size: 12px; font-weight: 600; color: var(--text);
+  min-width: 0; display: flex; align-items: baseline; gap: 6px;
+  font-size: 12px; color: var(--text);
+  text-align: left;
+  overflow: hidden;
+}
+.name .nt {
+  font-weight: 400; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.name small { font-size: 10px; font-weight: 500; color: var(--dim); font-family: var(--font-num); }
+.name small { flex: none; font-size: 10.5px; color: var(--dim); font-family: var(--font-num); }
+.name .type-badge { flex: none; }
 .type-badge {
-  font-style: normal; font-size: 9px; font-weight: 700; line-height: 1;
-  padding: 2px 4px; border-radius: 4px;
-  background: var(--panel-3); color: var(--muted);
+  font-style: normal; font-size: 9px; line-height: 1;
+  padding: 1px 3px; border-radius: 2px;
+  border: 1px solid var(--line); color: var(--dim);
 }
-.price {
-  font-size: 12.5px; font-weight: 700; text-align: right;
-  min-width: 62px; letter-spacing: -.2px;
-}
+.price { font-size: 12px; font-weight: 600; }
+.chg { font-family: var(--font-num); font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .pill {
-  font-size: 11px; font-weight: 700; text-align: right;
-  min-width: 54px;
-  padding: 2px 6px; border-radius: 6px;
-  background: var(--panel-3);
+  font-size: 12px; font-weight: 600;
+  padding: 0; background: none; border-radius: 0;
 }
-.pill.pct-up { color: var(--up); background: var(--up-soft); }
-.pill.pct-down { color: var(--down); background: var(--down-soft); }
+.pill.pct-up { color: var(--up); background: none; }
+.pill.pct-down { color: var(--down); background: none; }
+.pill.pct-flat { color: var(--muted); background: none; }
+
+/* 价格跳动高亮：只在数字变化的那一下闪一下底色，随后淡出（行情软件的习惯） */
+/* 动画本体在 shared/theme.css（四个窗口共用）。
+   高亮要贴合数字本身，别糊满整列：靠右收缩 + 内边距 + 负外边距保持原来的列对齐 */
+.price {
+  justify-self: end;
+  padding: 1px 4px;
+  margin-right: -4px;
+  border-radius: 2px;
+  transition: background-color 420ms ease-out;
+}
 
 /* 行尾图标 */
-.row-actions { display: flex; align-items: center; gap: 1px; }
-.icon-btn {
-  width: 24px; height: 24px; padding: 0;
-  border: none; background: transparent; border-radius: 6px;
-  display: grid; place-items: center;
-  color: var(--dim);
-}
-.icon-btn:hover { background: var(--panel-3); color: var(--text); }
+/* 行内操作默认隐藏：桌面列表的样子，hover / 选中 / 键盘聚焦时才露出来 */
+.row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 1px; opacity: 0; }
+.stock:hover .row-actions,
+.stock:focus-within .row-actions,
+.stock.sel .row-actions { opacity: 1; }
+.row-actions .icon-btn { width: 22px; height: 22px; }
+.row-actions .icon-btn svg { width: 13px; height: 13px; }
 .icon-btn.bell.on { color: var(--accent); }
 .icon-btn.bell.off { color: var(--dim); }
 .icon-btn.bell.off:hover { color: var(--muted); }
 
-/* ---------- 搜索 ---------- */
-.search-inline { position: relative; flex: 1; max-width: 260px; }
-#kw { width: 100%; }
+/* ---------- 搜索 / 联想下拉（Win11 弹出层） ---------- */
+.search-inline { position: relative; flex: 1; max-width: 190px; }
+#kw {
+  width: 100%; height: 20px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  background: var(--field);
+}
 #kw::placeholder { color: var(--dim); }
 .suggest {
-  position: absolute; right: 0; top: calc(100% + 4px); z-index: 60;
-  width: 100%; max-height: 260px; overflow-y: auto;
+  position: absolute; right: 0; top: calc(100% + 3px); z-index: 60;
+  width: 240px; max-height: 280px; overflow-y: auto;
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 4px;
   box-shadow: var(--shadow-pop);
+  padding: 2px;
 }
 .suggest[hidden] { display: none; }
 .suggest-item {
   display: flex; align-items: baseline; gap: 7px;
-  padding: 6px 10px; cursor: pointer; font-size: 12px;
+  padding: 4px 8px; cursor: pointer; font-size: 11.5px;
+  border-radius: 2px;
 }
 .suggest-item:hover, .suggest-item.active { background: var(--accent-soft); }
 .suggest-item strong { font-weight: 600; }
-.suggest-item .code { color: var(--dim); font-size: 10px; font-family: var(--font-num); }
-.suggest-item .ex { margin-left: auto; color: var(--dim); font-size: 10px; }
+.suggest-item .code { color: var(--dim); font-size: 10.5px; font-family: var(--font-num); }
+.suggest-item .ex { margin-left: auto; color: var(--dim); font-size: 10.5px; }
 .suggest-item.searching { color: var(--dim); justify-content: center; }
 
-/* ---------- 状态栏 ---------- */
+/* ---------- 状态栏：24px 分段 ---------- */
 .status-bar {
   flex: none;
-  display: flex; align-items: center; gap: 10px;
-  padding: 6px 12px;
-  border-top: 1px solid var(--line-soft);
-  background: var(--panel);
+  display: flex; align-items: center;
+  height: 24px; padding: 0 10px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
   font-size: 10.5px; color: var(--muted);
 }
 .status-spacer { flex: 1; }
-#status { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+#status { display: inline-flex; align-items: center; gap: 0; min-width: 0; }
+#status .seg { padding: 0 8px; border-right: 1px solid var(--line-soft); }
+#status .seg:first-child { padding-left: 0; }
+#status .seg:last-child { border-right: 0; }
+.warn-text { color: var(--warn); }
 #appVer { color: var(--dim); font-family: var(--font-num); }
 .horn {
   border: none; background: var(--warn-soft); color: var(--warn);
-  font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 2px;
+  margin-left: 6px;
 }
 .update-badge {
-  display: inline-block; font-size: 10px; font-weight: 700; line-height: 1.6;
-  padding: 1px 7px; border-radius: 999px;
+  display: inline-block; font-size: 10px; line-height: 15px;
+  padding: 0 6px; border-radius: 2px; margin-right: 8px;
   color: #fff; background: var(--accent); cursor: pointer;
 }
 .update-badge[hidden] { display: none; }
@@ -186,131 +236,92 @@ h2::before {
 /* ---------- 更多菜单 ---------- */
 .more-wrap { position: relative; }
 .more-menu {
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 70;
-  min-width: 132px; padding: 4px;
-  display: flex; flex-direction: column; gap: 1px;
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 70;
+  min-width: 128px; padding: 3px;
+  display: flex; flex-direction: column;
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 4px;
   box-shadow: var(--shadow-pop);
 }
 .more-menu[hidden] { display: none; }
 .more-menu button {
   border: none; background: transparent; text-align: left;
-  padding: 6px 10px; border-radius: 6px; color: var(--text); font-size: 12px;
+  padding: 5px 9px; border-radius: 2px; color: var(--text); font-size: 11.5px;
 }
-.more-menu button:hover { background: var(--accent-soft); }
+.more-menu button:hover { background: var(--panel-2); }
 
-/* ---------- 弹窗 ---------- */
+/* ---------- 对话框（诊断 / 自检 / 更新）：Win32 模态框观感 ---------- */
 .modal-overlay {
   position: fixed; inset: 0; z-index: 200;
   display: grid; place-items: center;
-  background: rgba(8, 12, 18, .55);
-  backdrop-filter: blur(3px);
+  background: rgba(0, 0, 0, .38);
 }
 .modal-overlay[hidden] { display: none; }
 .modal {
-  width: min(420px, calc(100% - 40px));
-  max-height: calc(100% - 60px);
+  width: min(400px, calc(100% - 32px));
+  max-height: calc(100% - 48px);
   display: flex; flex-direction: column;
-  background: var(--panel);
+  background: var(--bg);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 4px;
   box-shadow: var(--shadow-pop);
   overflow: hidden;
 }
 .modal-head {
   flex: none;
   display: flex; align-items: center; justify-content: space-between;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--line-soft);
-  font-size: 12.5px;
+  height: 30px; padding: 0 6px 0 10px;
+  background: var(--chrome-bar);
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px; font-weight: 600;
 }
 .modal-head button {
   border: none; background: transparent; color: var(--muted);
-  width: 24px; height: 24px; padding: 0; border-radius: 6px;
+  width: 32px; height: 22px; padding: 0; border-radius: 2px; font-size: 11px;
 }
 .modal-head button:hover { background: var(--panel-3); color: var(--text); }
-.modal-body { overflow-y: auto; padding: 12px 14px 14px; font-size: 12px; }
+.modal-body { overflow-y: auto; padding: 10px 12px 12px; font-size: 11.5px; }
 body.modal-open { overflow: hidden; }
 
 /* 诊断 */
 .diag-row {
   display: flex; align-items: center; justify-content: space-between;
-  gap: 10px; padding: 5px 0; font-size: 12px;
+  gap: 10px; padding: 4px 0; font-size: 11.5px;
   border-bottom: 1px solid var(--line-soft);
 }
 .diag-row span { color: var(--muted); }
 .diag-row strong { font-weight: 600; }
 .diag-errs { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .diag-err {
-  font-size: 11px; color: var(--warn);
-  background: var(--warn-soft); border-radius: 6px; padding: 5px 8px;
+  font-size: 10.5px; color: var(--warn);
+  border-left: 2px solid var(--warn);
+  padding: 4px 8px;
   font-family: var(--font-num); word-break: break-all;
+  background: var(--warn-soft);
 }
 .diag-hint { margin-top: 9px; }
+.diag-ok { font-size: 11px; color: var(--dim); padding: 4px 0; }
 
 /* 自检 */
 .probe {
   display: flex; align-items: flex-start; gap: 8px;
-  padding: 6px 0; font-size: 11.5px;
+  padding: 5px 0; font-size: 11px;
   border-bottom: 1px solid var(--line-soft);
 }
-.probe .dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; flex: none; }
+.probe .dot { width: 6px; height: 6px; border-radius: 50%; margin-top: 5px; flex: none; }
 .probe.pass .dot { background: var(--down); }
 .probe.fail .dot { background: var(--up); }
-.probe small { color: var(--dim); font-size: 10.5px; font-family: var(--font-num); }
+.probe small { color: var(--dim); font-size: 10px; font-family: var(--font-num); }
 .row { display: flex; gap: 8px; margin-bottom: 10px; }
-
-/* 设置 */
-.set-group { margin-bottom: 16px; }
-.set-group:last-of-type { margin-bottom: 8px; }
-.set-title {
-  font-size: 11px; font-weight: 700; color: var(--accent);
-  letter-spacing: .5px; margin-bottom: 7px;
-  padding-bottom: 5px; border-bottom: 1px solid var(--line-soft);
-}
-.set-row {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 12px; min-height: 30px;
-}
-.set-label { color: var(--muted); font-size: 12px; }
-.set-ctl { display: inline-flex; align-items: center; gap: 5px; }
-.set-ctl input[type="number"] { width: 76px; text-align: right; font-family: var(--font-num); }
-.set-unit { font-style: normal; color: var(--dim); font-size: 11px; }
-.set-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-/* 设置页底部的「保存设置」必须一直吸附在弹窗底部：
-   设置项有五组，内容比弹窗高，按钮被推到滚动区末尾的话用户根本点不到
-   （表现为「改了主题但保存了没反应」）。负边距让它贴到弹窗两角。 */
-.set-footer {
-  position: sticky; bottom: 0; z-index: 2;
-  margin: 4px -14px -14px;
-  padding: 10px 14px 12px;
-  background: var(--panel);
-  border-top: 1px solid var(--line);
-}
-.set-footer button { width: 100%; height: 34px; font-size: 13px; }
-
-/* 代理连通性测试结果 */
-.test-result { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 11px; }
-.test-result.ok strong { color: var(--down); }
-.test-result.warn strong { color: var(--warn); }
-.test-result.bad strong { color: var(--up); }
-.test-result em { font-style: normal; color: var(--dim); font-size: 10px; width: 100%; }
-.probe-chip {
-  font-size: 10px; padding: 2px 6px; border-radius: 999px;
-  background: var(--panel-3); color: var(--muted);
-}
-.probe-chip.ok { background: var(--down-soft); color: var(--down); }
-.probe-chip.bad { background: var(--up-soft); color: var(--up); }
 
 /* 更新说明 */
 .update-notes {
   max-height: 220px; overflow-y: auto; margin: 8px 0;
-  padding: 8px 10px;
-  border: 1px solid var(--line); border-radius: 8px;
-  background: var(--panel-2); color: var(--muted);
-  font-size: 11px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+  padding: 7px 9px;
+  border: 1px solid var(--line); border-radius: 3px;
+  background: var(--field); color: var(--muted);
+  font-size: 10.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
 }
-.update-actions { display: flex; gap: 6px; }
-.update-actions button { flex: 1; }
+.update-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.update-actions button { min-width: 80px; }

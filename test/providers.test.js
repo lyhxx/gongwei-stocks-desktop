@@ -105,7 +105,7 @@ async function okAsync(name, fn) {
       if (u.includes('ulist.np')) {
         // 批量接口：一次返回全部标的（f2=最新价 f3=涨跌幅 f4=涨跌额 f18=昨收）
         return { ok: true, status: 200, json: async () => ({ data: { diff: [
-          { f13: 1, f12: '600000', f14: '浦发银行', f2: 7.85, f3: 0.64, f4: 0.05, f5: 100, f6: 1000, f15: 7.9, f16: 7.78, f17: 7.79, f18: 7.80 },
+          { f13: 1, f12: '600000', f14: '浦发银行', f2: 7.85, f3: 0.64, f4: 0.05, f5: 100, f6: 1000, f8: 0.42, f10: 1.37, f15: 7.9, f16: 7.78, f17: 7.79, f18: 7.80 },
           { f13: 0, f12: '000001', f14: '平安银行', f2: 10.0, f3: 1.01, f4: 0.1, f5: 200, f6: 2000, f15: 10.1, f16: 9.9, f17: 9.95, f18: 9.9 },
         ] } }) };
       }
@@ -130,16 +130,30 @@ async function okAsync(name, fn) {
     assert.strictEqual(rows[0].latestPrice, 7.85, '批量接口 f2 才是最新价');
     assert.strictEqual(rows[0].changePercent, 0.64);
     assert.strictEqual(rows[0].decimals, 2, '小数位按品种兜底');
+    // 量比（f10）与换手率（f8）必须从批量接口拿到：早期靠单只 stock/get 补，
+    // 那个端点在部分网络被 reset，「成交量异动」提醒就永远不触发
+    assert.strictEqual(rows[0].volumeRatio, 1.37, '量比来自 f10');
+    assert.strictEqual(rows[0].turnover, 0.42, '换手率来自 f8');
   });
-  await okAsync('批量接口挂了会自动退回逐只请求', async () => {
+  await okAsync('批量接口挂了会自动退回逐只请求（同样走 ulist，不再依赖 stock/get）', async () => {
+    const one = { data: { diff: [
+      { f13: 1, f12: '600000', f14: '浦发银行', f2: 7.85, f3: 0.64, f4: 0.05, f5: 100, f6: 1000, f8: 0.42, f10: 1.37, f15: 7.9, f16: 7.78, f17: 7.79, f18: 7.80 },
+    ] } };
+    const seenUrls = [];
     global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('ulist.np')) throw new Error('batch down');
-      return { ok: true, status: 200, json: async () => ({ data: { f43: 785, f60: 780, f169: 5, f170: 64, f58: '浦发银行', f59: 2 } }) };
+      seenUrls.push(u);
+      // 多只一起带（secids 里有逗号）时失败，单只请求成功 —— 模拟批量接口抽风。
+      // 注意 fields=... 本身就有逗号，必须只看 secids 参数
+      const m = u.match(/secids=([^&]*)/);
+      if (m && m[1].includes(',')) throw new Error('batch down');
+      if (u.includes('ulist.np')) return { ok: true, status: 200, json: async () => one };
+      throw new Error('unexpected url ' + u);
     };
     const [row] = await P.fetchEastmoney([{ id: 'a', code: '600000', name: '浦发银行', market: 'CN', exchange: 'SH' }]);
     assert.strictEqual(row.ok, true, '退回逐只后仍应有数据');
     assert.strictEqual(row.latestPrice, 7.85);
+    assert.ok(!seenUrls.some((u) => u.includes('stock/get')), '不应再打 stock/get：' + seenUrls.join(' | '));
   });
   await okAsync('全部通道挂掉：合并后 ok=false、来源 none', async () => {
     global.fetch = async () => { throw new Error('net down'); };
@@ -150,18 +164,7 @@ async function okAsync(name, fn) {
     assert.strictEqual(source, 'none');
     assert.strictEqual(rows[0].ok, false);
   });
-  await okAsync('东财缺 f59 时用 f152 定精度（单只接口）', async () => {
-    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: { f43: 7850, f60: 7800, f169: 50, f170: 64, f58: 'X', f152: 3 } }) });
-    const row = await P.fetchOneEastmoney({ id: 'a', code: '600000', name: 'X', market: 'CN', exchange: 'SH' });
-    assert.strictEqual(row.latestPrice, 7.85, '应按 f152=3 除以 1000');
-    assert.strictEqual(row.decimals, 3);
-  });
-  await okAsync('f59/f152 都缺时按 A 股默认除以 100（空值不能被当成 0 位小数）', async () => {
-    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: { f43: 785, f60: 780, f169: 5, f170: 64, f58: 'X' } }) });
-    const row = await P.fetchOneEastmoney({ id: 'a', code: '600000', name: 'X', market: 'CN', exchange: 'SH' });
-    assert.strictEqual(row.latestPrice, 7.85, '应按默认 100 换算，而不是除以 1');
-    assert.strictEqual(row.decimals, 2);
-  });
+  // 注：stock/get（f43/f59/f152 那套放大整数口径）已不再使用，相关精度换算用例随之下线。
 
   console.log('[6.5] K 线 / 分时（mock 东财历史接口）');
   await okAsync('K 线解析：日期/开收高低/量额/涨跌幅', async () => {
@@ -205,8 +208,14 @@ async function okAsync(name, fn) {
     await P.fetchKline({ code: '600000', exchange: 'SH' }, 'day');
     assert.ok(seen.includes('end='), '缺少 end 会拿不到数据：' + seen);
   });
-  await okAsync('实时明细解析：今开/昨收/今高/今低/量/额/换手率', async () => {
-    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: { f43: 907, f44: 915, f45: 900, f46: 905, f47: 517593, f48: 469969405, f58: '浦发银行', f59: 2, f60: 906, f168: 16, f169: 1, f170: 11 } }) });
+  await okAsync('实时明细解析（走 ulist 单只）：今开/昨收/今高/今低/量/额/换手率', async () => {
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (!u.includes('ulist.np')) throw new Error('明细不应再打 stock/get：' + u);
+      return { ok: true, status: 200, json: async () => ({ data: { diff: [
+        { f13: 1, f12: '600000', f14: '浦发银行', f2: 9.07, f3: 0.11, f4: 0.01, f5: 517593, f6: 469969405, f8: 0.16, f10: 1.2, f15: 9.15, f16: 9.00, f17: 9.05, f18: 9.06 },
+      ] } }) };
+    };
     const d = await P.fetchStockDetail({ code: '600000', exchange: 'SH', market: 'CN' });
     assert.strictEqual(d.open, 9.05);
     assert.strictEqual(d.preClose, 9.06);
@@ -214,8 +223,14 @@ async function okAsync(name, fn) {
     assert.strictEqual(d.low, 9.0);
     assert.strictEqual(d.volume, 517593);
     assert.strictEqual(d.amount, 469969405);
-    assert.strictEqual(d.turnover, 0.16, 'f168 是换手率×100');
+    assert.strictEqual(d.turnover, 0.16, 'f8 是换手率%');
     assert.strictEqual(d.decimals, 2);
+  });
+  await okAsync('实时明细：空数据要抛错（交给窗口显示失败原因）', async () => {
+    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: { diff: [] } }) });
+    let threw = false;
+    try { await P.fetchStockDetail({ code: '600000', exchange: 'SH', market: 'CN' }); } catch (e) { threw = /empty data/.test(e.message); }
+    assert.ok(threw, '空 diff 应抛 empty data');
   });
   await okAsync('分时解析：prePrice + 价格/量', async () => {
     global.fetch = async () => ({ ok: true, status: 200, json: async () => ({
@@ -512,6 +527,22 @@ async function okAsync(name, fn) {
     assert.strictEqual(t('BK0475'), 'BOARD/board/2');
     assert.strictEqual(t('bk0475'), 'BOARD/board/2');
   });
+  ok('韩国指数：KS11 归类为 KRX 指数、2 位小数', () => {
+    const t = (c) => { const k = P.classifyCode(c); return `${k.exchange}/${k.securityType}/${k.decimals}`; };
+    assert.strictEqual(t('KS11'), 'KRX/index/2');
+    assert.strictEqual(t('KOSDAQ'), 'KRX/index/2');
+    assert.strictEqual(P.eastmoneySecid({ code: 'KS11', market: 'KR' }), '100.KS11');
+    assert.strictEqual(P.eastmoneySecid({ code: 'KS11', market: 'US', sourceIds: { eastmoney: '100.KS11' } }), '100.KS11');
+  });
+  ok('东财 suggest：100.* 是全球指数，韩国的进 KR、其余进 GLOBAL（不能再当美股）', () => {
+    const kr = P.marketFromSuggest({ QuoteID: '100.KS11', Classify: 'UniversalIndex', Code: 'KS11' });
+    assert.strictEqual(kr.market, 'KR');
+    assert.strictEqual(kr.exchange, 'KRX');
+    const dj = P.marketFromSuggest({ QuoteID: '100.DJIA', Classify: 'UniversalIndex', Code: 'DJIA' });
+    assert.strictEqual(dj.market, 'GLOBAL');
+    // 真正的美股仍然是 105/106/107
+    assert.strictEqual(P.marketFromSuggest({ QuoteID: '105.AAPL', Classify: 'UsStock', Code: 'AAPL' }).market, 'US');
+  });
   ok('东财 secid：板块 90.、港股 116.', () => {
     assert.strictEqual(P.eastmoneySecid({ code: 'BK0475', market: 'BOARD', exchange: 'BOARD' }), '90.BK0475');
     assert.strictEqual(P.eastmoneySecid({ code: '00700', market: 'HK', exchange: 'HKEX' }), '116.00700');
@@ -534,6 +565,21 @@ async function okAsync(name, fn) {
     const h = P.directCodeCandidate('00700');
     assert.strictEqual(h.market, 'HK');
     assert.strictEqual(h.exchange, 'HKEX');
+  });
+  await okAsync('新浪通道跳过韩股 / 全球指数（它没有这些标的）', async () => {
+    const seen = [];
+    global.fetch = async (url) => {
+      seen.push(String(url));
+      return { ok: true, status: 200, arrayBuffer: async () => Buffer.from('', 'latin1') };
+    };
+    const rows = await P.fetchSina([
+      { id: 'a', code: 'KS11', name: '韩国KOSPI', market: 'KR', exchange: 'KRX' },
+      { id: 'b', code: '113.rb2612', name: '螺纹钢2612', market: 'FUT', exchange: 'SHFE' },
+    ]);
+    assert.strictEqual(rows.length, 2);
+    assert.strictEqual(rows[0].ok, false, '韩股在新浪取不到数据');
+    assert.strictEqual(rows[1].ok, false, '期货同样没有');
+    assert.ok(!seen.some((u) => /ks11|kr/i.test(u)), '不应拼出韩股 symbol：' + seen.join(' | '));
   });
   await okAsync('新浪通道跳过板块（它没有 BK 标的）', async () => {
     const urls = [];
@@ -697,6 +743,136 @@ async function okAsync(name, fn) {
     assert.strictEqual(s.snapshotDue, true);
     assert.strictEqual(s.phase, 'us-after-close');
     assert.strictEqual(s.day, '2026-06-15');
+  });
+  ok('渐进合并不会把已有数据降级成 --（carryForward）', () => {
+    const prev = [{ stockId: 'a', code: 'KS11', ok: true, latestPrice: 5510.7, changePercent: 3.0 }];
+    // 第一路回来只有 A 股，KS11 这一行是 ok:false → 必须沿用上一轮的值
+    const rows = P.carryForward(
+      [{ stockId: 'a', code: 'KS11', ok: false }, { stockId: 'b', code: '600519', ok: true, latestPrice: 1470 }],
+      prev,
+    );
+    assert.strictEqual(rows[0].ok, true, '有旧值就不能降级');
+    assert.strictEqual(rows[0].latestPrice, 5510.7);
+    assert.strictEqual(rows[0].stale, true, '标记为旧值，方便将来做置灰');
+    assert.strictEqual(rows[1].latestPrice, 1470);
+    // 从来没有值 → 保持 ok:false（首次加载就该显示 --）
+    const first = P.carryForward([{ stockId: 'c', ok: false }], []);
+    assert.strictEqual(first[0].ok, false);
+    // 新一轮真的拿到值 → 覆盖旧值，不再 stale
+    const fresh = P.carryForward([{ stockId: 'a', ok: true, latestPrice: 5520 }], prev);
+    assert.strictEqual(fresh[0].latestPrice, 5520);
+    assert.strictEqual(fresh[0].stale, undefined);
+  });
+  ok('期货：secid 形式归类为 FUT、精度为 null（按原样显示）', () => {
+    const t = (c) => { const k = P.classifyCode(c); return `${k.exchange}/${k.securityType}/${k.decimals}`; };
+    assert.strictEqual(t('113.rb2612'), 'SHFE/futures/null');
+    assert.strictEqual(t('101.GC00Y'), 'COMEX/futures/null');
+    // 期货 secid 不能靠猜：没有 sourceIds 时必须原样用输入的 secid
+    assert.strictEqual(P.eastmoneySecid({ code: '113.rb2612', market: 'FUT' }), '113.rb2612');
+    assert.strictEqual(P.eastmoneySecid({ code: 'rb2612', market: 'FUT' }), '', '裸代码没有 secid，不能瞎猜');
+  });
+  ok('现货（XAU/XAG 金银、上金所、港伦敦金）：归类 SPOT、secid 只认显式值', () => {
+    const t = (c) => { const k = P.classifyCode(c); return `${k.exchange}/${k.securityType}/${k.decimals}`; };
+    assert.strictEqual(t('122.XAU'), 'FORPM/spot/null');
+    assert.strictEqual(t('118.AU9999'), 'SGE/spot/null');
+    assert.strictEqual(P.eastmoneySecid({ code: '122.XAU', market: 'SPOT' }), '122.XAU');
+    assert.strictEqual(P.eastmoneySecid({ code: 'XAU', market: 'SPOT' }), '', '裸符号没有 secid，不能瞎猜');
+    const d = P.directCodeCandidate('122.XAU');
+    assert.strictEqual(d.market, 'SPOT');
+    assert.strictEqual(d.code, 'XAU');
+    assert.strictEqual(d.sourceIds.eastmoney, '122.XAU');
+    // XAU/XAG 是金银现货符号，绝不能当美股代码加进自选
+    assert.strictEqual(P.directCodeCandidate('XAU'), null);
+    assert.strictEqual(P.directCodeCandidate('XAG'), null);
+    const sug = P.marketFromSuggest({ QuoteID: '122.XAU', Classify: 'FORPM', Code: 'XAU', SecurityTypeName: '现货' });
+    assert.strictEqual(sug.market, 'SPOT');
+    assert.strictEqual(sug.exchange, 'FORPM');
+    assert.strictEqual(P.typeFromSuggest({ Classify: 'FORPM', SecurityTypeName: '现货' }), 'spot');
+    assert.strictEqual(P.typeFromSuggest({ Classify: 'SGE', SecurityTypeName: '现货' }), 'spot');
+  });
+  ok('东财 suggest：期货识别为 FUT / 交易所按市场号', () => {
+    const rb = P.marketFromSuggest({ QuoteID: '113.rb2612', Classify: 'Futures', Code: 'rb2612', JYS: 'SHFE' });
+    assert.strictEqual(rb.market, 'FUT');
+    assert.strictEqual(rb.exchange, 'SHFE');
+    const cf = P.marketFromSuggest({ QuoteID: '220.IM2612', Classify: 'Futures', Code: 'IM2612' });
+    assert.strictEqual(cf.exchange, 'CFFEX');
+    // 广期所返回的 Classify 是 'GFEX'，必须按市场号兜住，否则会掉进美股分支
+    const lc = P.marketFromSuggest({ QuoteID: '225.lcm', Classify: 'GFEX', Code: 'lcm' });
+    assert.strictEqual(lc.market, 'FUT');
+    assert.strictEqual(lc.exchange, 'GFEX');
+    const gc = P.marketFromSuggest({ QuoteID: '101.GC00Y', Classify: 'UniversalFutures', Code: 'GC00Y' });
+    assert.strictEqual(gc.market, 'FUT');
+    assert.strictEqual(gc.exchange, 'COMEX');
+    assert.strictEqual(P.typeFromSuggest({ Classify: 'Futures', SecurityTypeName: '期货' }), 'futures');
+    assert.strictEqual(P.typeFromSuggest({ Classify: 'UniversalFutures', SecurityTypeName: '期货' }), 'futures');
+  });
+  ok('直接输入 113.rb2612 可直接添加（不依赖搜索）', () => {
+    const d = P.directCodeCandidate('113.rb2612');
+    assert.strictEqual(d.market, 'FUT');
+    assert.strictEqual(d.code, 'rb2612', '列表里显示合约号，不显示整串 secid');
+    assert.strictEqual(d.sourceIds.eastmoney, '113.rb2612');
+    assert.strictEqual(P.directCodeCandidate('rb2612'), null, '裸代码不认，避免猜错合约');
+  });
+  ok('期货：有期货自选就保持刷新（日盘+夜盘连轴转）', () => {
+    const cfg = { marketHoursOnly: true, refreshIntervalSeconds: 3 };
+    const deepNight = new Date('2026-12-03T19:30:00Z'); // 次日 03:30 北京，所有股票市场都休市
+    assert.strictEqual(M.planTick(cfg, deepNight, {}).action, 'idle');
+    const fut = M.planTick(cfg, deepNight, { hasFUT: true });
+    assert.strictEqual(fut.action, 'fetch');
+    assert.strictEqual(fut.reason, 'futures-continuous');
+    assert.strictEqual(M.tracksNeeded([{ market: 'FUT' }]).hasFUT, true);
+    assert.strictEqual(M.tracksNeeded([{ market: 'SPOT' }]).hasSPOT, true);
+    // 现货同样按持续交易处理
+    const spot = M.planTick(cfg, deepNight, { hasSPOT: true });
+    assert.strictEqual(spot.action, 'fetch');
+    assert.strictEqual(spot.reason, 'spot-continuous');
+  });
+  ok('轨的启用：韩国 KOSPI 只开韩股轨；道指这类 GLOBAL 同时开美股与韩股轨', () => {
+    const kr = M.tracksNeeded([{ market: 'CN' }, { market: 'KR' }]);
+    assert.deepStrictEqual(kr, { hasHK: false, hasUS: false, hasKR: true, hasFUT: false, hasSPOT: false }, '只加 KOSPI 不应让夜里也发请求');
+    const glob = M.tracksNeeded([{ market: 'GLOBAL' }]);
+    assert.deepStrictEqual(glob, { hasHK: false, hasUS: true, hasKR: true, hasFUT: false, hasSPOT: false }, '道指白天和夜里都会动');
+    const all = M.tracksNeeded([{ market: 'CN' }, { market: 'HK' }, { market: 'US' }, { market: 'KR' }, { market: 'FUT' }]);
+    assert.deepStrictEqual(all, { hasHK: true, hasUS: true, hasKR: true, hasFUT: true, hasSPOT: false });
+    assert.deepStrictEqual(M.tracksNeeded([]), { hasHK: false, hasUS: false, hasKR: false, hasFUT: false, hasSPOT: false });
+  });
+  ok('韩股时段：08:00–14:30 北京、无午休（A 股午休时它在交易）', () => {
+    const krAt = (iso) => M.krSessionPhase(new Date(iso));
+    // 2026-12-03 是周四；UTC+8
+    assert.strictEqual(krAt('2026-12-02T23:59:00Z').phase, 'before-open', '07:59 未开盘');
+    assert.strictEqual(krAt('2026-12-03T00:00:00Z').trading, true, '08:00 开盘');
+    // 11:50 北京 = A 股午休，韩股仍在连续交易
+    assert.strictEqual(krAt('2026-12-03T03:50:00Z').trading, true, 'A 股午休时韩股在交易');
+    assert.strictEqual(krAt('2026-12-03T03:50:00Z').phase, 'morning');
+    assert.strictEqual(krAt('2026-12-03T06:29:00Z').trading, true, '14:29 仍在交易');
+    const snap = krAt('2026-12-03T06:40:00Z'); // 14:40
+    assert.strictEqual(snap.trading, false, '14:30 收盘');
+    assert.strictEqual(snap.snapshotDue, true, '收盘后有快照窗口');
+    assert.strictEqual(krAt('2026-12-03T08:00:00Z').phase, 'closed', '15:00 之后完全休市');
+    assert.strictEqual(krAt('2026-12-05T03:00:00Z').phase, 'weekend', '周六休市');
+    assert.strictEqual(M.describePhase('weekend', 'KR'), '韩股周末休市');
+  });
+  ok('调度：有韩股自选时，A 股/港股午休也会请求', () => {
+    const cfg = { marketHoursOnly: true, refreshIntervalSeconds: 3 };
+    // 12:30 北京：A 股午休、港股午休（12:00–13:00）、美股未开盘
+    const lunch = new Date('2026-12-03T04:30:00Z');
+    assert.strictEqual(M.planTick(cfg, lunch, {}).action, 'idle', '没有韩股时午休就该睡');
+    const withKr = M.planTick(cfg, lunch, { hasKR: true });
+    assert.strictEqual(withKr.action, 'fetch');
+    assert.strictEqual(withKr.reason, 'kr-trading');
+    assert.strictEqual(withKr.krInfo.trading, true);
+    // 14:40：韩股已收盘，但 A 股还在下午盘，正常请求就顺带把韩股最终价抓了
+    const late = M.planTick(cfg, new Date('2026-12-03T06:40:00Z'), { hasKR: true });
+    assert.strictEqual(late.action, 'fetch');
+    assert.strictEqual(late.reason, 'afternoon');
+    // 韩股快照窗口只在「A 股休市而韩股刚收盘」时才用得上（例如 A 股节假日）
+    const krSnap = M.planTick(cfg, new Date('2026-10-01T06:40:00Z'), { hasKR: true }); // 国庆：A 股休市，韩股 14:30 刚收
+    assert.strictEqual(krSnap.action, 'snapshot');
+    assert.strictEqual(krSnap.market, 'KR');
+    assert.strictEqual(
+      M.planTick(cfg, new Date('2026-10-01T06:40:00Z'), { hasKR: true, krCloseSnapshotDay: '2026-10-01' }).action,
+      'idle', '同一天不重复抓',
+    );
   });
   ok('美股节假日休市（规则算出来的，不用维护表）', () => {
     assert.strictEqual(M.isUsTradingDay('2026-12-25'), false, '圣诞节');

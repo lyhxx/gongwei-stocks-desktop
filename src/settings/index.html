@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>设置</title>
+<link rel="stylesheet" href="../shared/theme.css" />
+<link rel="stylesheet" href="../shared/chrome.css" />
+<link rel="stylesheet" href="./settings.css" />
+</head>
+<body class="framed">
+<div class="win">
+  <header class="win-title">
+    <div class="title-left"><span class="app-name">设置</span></div>
+    <div class="title-center"></div>
+    <div class="title-right">
+      <div class="win-btns">
+        <button data-win-btn="minimize" title="最小化">
+          <svg viewBox="0 0 10 10" aria-hidden="true"><line x1="1" y1="5" x2="9" y2="5" /></svg>
+        </button>
+        <button data-win-btn="close" class="close" title="关闭">
+          <svg viewBox="0 0 10 10" aria-hidden="true"><line x1="1.5" y1="1.5" x2="8.5" y2="8.5" /><line x1="8.5" y1="1.5" x2="1.5" y2="8.5" /></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="set-body">
+    <nav class="set-nav" id="setNav">
+      <button data-page="look" class="active">外观</button>
+      <button data-page="market">行情</button>
+      <button data-page="float">浮窗</button>
+      <button data-page="alert">提醒</button>
+      <button data-page="net">网络</button>
+    </nav>
+
+    <div class="set-panes">
+      <div class="set-error" id="setStatus" hidden></div>
+      <section class="pane active" data-page="look">
+        <div class="row">
+          <span class="label">主题</span>
+          <select id="setTheme">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+        </div>
+        <div class="row">
+          <span class="label">浮窗透明度</span>
+          <span class="ctl"><input id="setOpacity" type="number" min="30" max="100" step="1" /><i class="unit">%</i></span>
+        </div>
+        <p class="hint">主题选「跟随系统」时，Windows 切换深浅色会自动跟随；深色最适合摸鱼。</p>
+      </section>
+
+      <section class="pane" data-page="market">
+        <div class="row">
+          <span class="label">刷新间隔</span>
+          <span class="ctl"><input id="setInterval" type="number" min="2" max="60" step="1" /><i class="unit">秒</i></span>
+        </div>
+        <div class="row">
+          <span class="label">仅交易时段请求</span>
+          <label class="switch"><input id="setMarketHours" type="checkbox" /><span class="track"></span></label>
+        </div>
+        <div class="row">
+          <span class="label">价格跳动高亮</span>
+          <label class="switch"><input id="setTickFlash" type="checkbox" /><span class="track"></span></label>
+        </div>
+        <p class="hint">价格变动的一瞬间，数字底色闪一下红/绿并淡出；嫌吵可以关掉。</p>
+        <p class="hint" id="marketHoursHint"></p>
+      </section>
+
+      <section class="pane" data-page="float">
+        <div class="row">
+          <span class="label">显示浮窗</span>
+          <label class="switch"><input id="setFloatEnabled" type="checkbox" /><span class="track"></span></label>
+        </div>
+        <div class="row">
+          <span class="label">浮窗显示指数</span>
+          <label class="switch"><input id="setFloatIndices" type="checkbox" /><span class="track"></span></label>
+        </div>
+        <div class="row">
+          <span class="label">浮窗快捷键</span>
+          <input id="setHotkey" class="hotkey" readonly placeholder="点这里，按下组合键" />
+        </div>
+        <p class="hint" id="hotkeyStatus">默认 Ctrl+Shift+M；被输入法（简繁切换）或其它软件占用时会在这里提示</p>
+      </section>
+
+      <section class="pane" data-page="alert">
+        <div class="row">
+          <span class="label">桌面通知</span>
+          <label class="switch"><input id="setNotify" type="checkbox" /><span class="track"></span></label>
+        </div>
+        <div class="row">
+          <span class="label">声音提醒</span>
+          <label class="switch"><input id="setSound" type="checkbox" /><span class="track"></span></label>
+        </div>
+        <p class="hint">桌面通知走 Windows 通知中心（需系统允许本程序通知）；声音是程序内提示音。</p>
+        <div class="actions">
+          <button id="btnTestSound">试听声音</button>
+          <button id="btnTestNotify">发条通知</button>
+        </div>
+      </section>
+
+      <section class="pane" data-page="net">
+        <div class="row">
+          <span class="label">代理模式</span>
+          <select id="setProxyMode">
+            <option value="system">跟随系统</option>
+            <option value="direct">不使用</option>
+            <option value="manual">手动指定</option>
+          </select>
+        </div>
+        <div class="row" id="proxyUrlRow">
+          <span class="label">代理地址</span>
+          <input id="setProxyUrl" type="text" placeholder="http://127.0.0.1:7890" />
+        </div>
+        <p class="hint" id="proxyHint"></p>
+        <div class="actions">
+          <button id="btnTestProxy">测试连通性</button>
+          <span class="test-result" id="proxyTestResult"></span>
+        </div>
+      </section>
+    </div>
+  </div>
+
+</div>
+
+<div class="win-resize" data-resize="n"></div>
+<div class="win-resize" data-resize="s"></div>
+<div class="win-resize" data-resize="w"></div>
+<div class="win-resize" data-resize="e"></div>
+<div class="win-resize" data-resize="nw"></div>
+<div class="win-resize" data-resize="ne"></div>
+<div class="win-resize" data-resize="sw"></div>
+<div class="win-resize" data-resize="se"></div>
+
+<script src="../shared/chrome.js"></script>
+<script src="./settings.js"></script>
+</body>
+</html>

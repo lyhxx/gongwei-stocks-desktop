@@ -2,7 +2,7 @@
  *
  * 浮窗是唯一「窗口 == 内容」的窗口：它压在别的窗口上面，
  * 四周多一圈透明边距就会挡住下面窗口的点击（项目踩过这个坑）。
- * 代价是 box-shadow 溢出窗口的部分会被裁掉，所以浮窗靠描边而不是阴影立体。
+ * 观感与主窗口一致：发丝线 + 等宽数字 + 紧凑行，不套卡片。
  */
 
 html, body {
@@ -12,46 +12,77 @@ html, body {
   overflow: hidden;
 }
 .card {
-  background: color-mix(in srgb, var(--panel) 95%, transparent);
+  background: var(--bg);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 6px;
   overflow: hidden;
   color: var(--text);
   -webkit-app-region: drag;
 }
 
-/* 顶栏：更新时间 + 涨跌家数 */
+/* 顶栏：更新时间 + 涨跌家数（20px） */
 header {
   display: flex; justify-content: space-between; align-items: center;
-  padding: 5px 9px 4px;
-  border-bottom: 1px solid var(--line-soft);
+  height: 20px; padding: 0 8px;
+  background: var(--chrome-bar);
+  border-bottom: 1px solid var(--line);
+  font-size: 10px; color: var(--dim);
 }
-header span { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
-#stat { letter-spacing: .3px; }
+header span { font-variant-numeric: tabular-nums; }
 
-/* 指数：横排卡片，自适应每行 3~4 个 */
+/* 指数：横排文字表，发丝线分隔，不画卡片 */
 .idx-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(70px, 1fr));
-  gap: 5px; padding: 6px 8px 6px 10px;
-  border-bottom: 1px solid var(--line-soft);
+  display: grid; grid-template-columns: repeat(3, 1fr);
+  border-bottom: 1px solid var(--line);
 }
 .idx-grid:empty { display: none; }
 .idx-card {
-  min-width: 0; padding: 4px 6px; border-radius: 6px;
-  background: var(--panel-2); border: 1px solid var(--line-soft);
+  min-width: 0; padding: 3px 7px;
+  border-right: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
 }
-.idx-name { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.idx-price { font-size: 12px; font-weight: 800; margin-top: 1px; font-variant-numeric: tabular-nums; }
-.idx-pct { font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; }
+/* 每行最后一列（3n）不要右边框，否则贴着窗口边缘多一条线 */
+.idx-grid .idx-card:nth-child(3n) { border-right: 0; }
+.idx-name {
+  font-size: 9.5px; color: var(--dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.idx-price {
+  font-family: var(--font-num); font-size: 12px; font-weight: 600;
+  margin-top: 0; font-variant-numeric: tabular-nums;
+}
+.idx-pct { font-family: var(--font-num); font-size: 10px; font-weight: 600; }
 
-/* 个股列表 */
-.list { padding: 3px 8px 4px 10px; max-height: 252px; overflow-y: auto; overflow-x: hidden; }
-.line { display: grid; grid-template-columns: minmax(0, 1fr) 58px 60px; gap: 6px; align-items: center; min-height: 25px; font-size: 12px; }
-.line .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
-.line strong { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; }
-.line em { font-style: normal; text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+/* 个股列表：名称 / 现价 / 涨跌%，行高 20px */
+.list { padding: 0; max-height: 252px; overflow-y: auto; overflow-x: hidden; }
+.line {
+  display: grid; grid-template-columns: minmax(0, 1fr) 62px 54px;
+  gap: 6px; align-items: center;
+  height: 20px; padding: 0 8px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11px;
+}
+.line:last-child { border-bottom: 0; }
+.line .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.line strong {
+  justify-self: end;
+  padding: 0 3px;
+  margin-right: -3px;
+  border-radius: 2px;
+  text-align: right; font-family: var(--font-num);
+  font-weight: 600; font-variant-numeric: tabular-nums;
+  transition: background-color 420ms ease-out;
+}
+.line em {
+  font-style: normal; text-align: right; font-family: var(--font-num);
+  font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.line em.up, .idx-pct.up { color: var(--up); }
+.line em.down, .idx-pct.down { color: var(--down); }
+.line em.flat, .idx-pct.flat { color: var(--muted); }
+.line .name { color: var(--text); }
 
-.empty { padding: 14px 8px; text-align: center; color: var(--muted); font-size: 11px; line-height: 1.7; }
+.empty { padding: 14px 8px; text-align: center; color: var(--dim); font-size: 10.5px; line-height: 1.7; }
 
 .flash { animation: flash .6s ease 3; }
 @keyframes flash { 50% { background: var(--accent-soft); } }

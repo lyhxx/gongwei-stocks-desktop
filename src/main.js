@@ -1,13 +1,13 @@
 // 工位看盘 - 主进程
-const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, globalShortcut, screen, nativeImage, net, session, shell, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, clipboard, globalShortcut, powerMonitor, screen, nativeImage, net, session, shell, nativeTheme } = require('electron');
 const path = require('path');
 const Store = require('electron-store');
 const { INDICES, defaultState, blankAlert } = require('./common/defaults');
-const { fetchEastmoney, fetchSina, searchStocks, selfTest, classifyCode, connectivityTest, mergeQuoteRows, fetchKline, fetchTrends, fetchStockDetail } = require('./common/providers');
+const { fetchEastmoney, fetchSina, searchStocks, selfTest, classifyCode, connectivityTest, mergeQuoteRows, carryForward, fetchKline, fetchTrends, fetchStockDetail } = require('./common/providers');
 const { setFetchImpl, fetchWithTimeout } = require('./common/http');
 const { normalizeProxyMode, normalizeProxyRules, describeResolvedProxy } = require('./common/proxy');
 const { isNewer, pickDownloadAsset } = require('./common/version');
-const { describePhase, planTick } = require('./common/market-hours');
+const { describePhase, planTick, tracksNeeded } = require('./common/market-hours');
 const { applyOrder, applyIndexOrder } = require('./common/order');
 const { checkAlerts, fmtPct } = require('./common/alerts');
 
@@ -101,8 +101,27 @@ function ensureDefaults() {
     raw.settings.main.refreshIntervalSeconds = d.settings.main.refreshIntervalSeconds;
     changed = true;
   }
+  // 老版本的默认值写的是 'Ctrl+Shift+M'，统一成 CommandOrControl 形式，
+  // 否则设置页的预设项对不上、会多出一条「自定义」重复项
+  if (raw.settings.floating.hotkey === 'Ctrl+Shift+M') {
+    raw.settings.floating.hotkey = 'CommandOrControl+Shift+M';
+    changed = true;
+  }
+  if (typeof raw.settings.floating.hotkey !== 'string') {
+    raw.settings.floating.hotkey = d.settings.floating.hotkey;
+    changed = true;
+  }
   if (typeof raw.settings.main.marketHoursOnly !== 'boolean') {
     raw.settings.main.marketHoursOnly = d.settings.main.marketHoursOnly;
+    changed = true;
+  }
+  if (typeof raw.settings.main.tickFlash !== 'boolean') {
+    raw.settings.main.tickFlash = d.settings.main.tickFlash;
+    changed = true;
+  }
+  const wb = raw.settings.main.windowBounds;
+  if (wb !== null && (typeof wb !== 'object' || !Number.isFinite(wb.width) || !Number.isFinite(wb.height))) {
+    raw.settings.main.windowBounds = null;
     changed = true;
   }
   if (changed) store.set(raw);
@@ -131,8 +150,104 @@ function normalizeStocks(st) {
     if (!s.market) { s.market = 'CN'; changed = true; }
     // 品种类型：老数据没有，用代码前缀推断（基金/可转债/股票）
     if (!s.securityType) { s.securityType = classifyCode(s.code).securityType; changed = true; }
+    // 东财 100.* 是全球指数（韩国KOSPI 等）。早期版本一律当美股存，结果只在美股时段刷新，
+    // 白天（含 A 股午休）根本不动。这里按 secid 纠正一次。
+    const emId = String((s.sourceIds && s.sourceIds.eastmoney) || '');
+    if (emId.startsWith('100.')) {
+      const wantKr = /^(KS11|KOSPI|KOSPI200|KS200|KOSDAQ)$/i.test(String(s.code || ''));
+      const wantMarket = wantKr ? 'KR' : 'GLOBAL';
+      if (s.market !== wantMarket) { s.market = wantMarket; changed = true; }
+      const wantExchange = wantKr ? 'KRX' : 'GLOBAL';
+      if (s.exchange !== wantExchange) { s.exchange = wantExchange; changed = true; }
+      if (s.usSuffix) { s.usSuffix = ''; changed = true; }
+    }
   });
   if (changed) store.set(st);
+}
+
+// ---------- 屏蔽 Windows 原生系统菜单 ----------
+// 右键标题栏（或任何 -webkit-app-region: drag 的区域）时，Windows 会弹自己的
+// 「还原 / 移动 / 大小 / 最小化 / 关闭」菜单。四个窗口都是自绘界面，弹出来非常出戏。
+// Electron 把这次点击报成 system-context-menu，preventDefault 就能吃掉。
+function blockSystemMenu(win, onRightClick) {
+  if (!win || win.isDestroyed()) return;
+  win.on('system-context-menu', (e) => {
+    e.preventDefault();
+    if (typeof onRightClick === 'function') onRightClick();
+  });
+}
+
+// ---------- 浮窗全局热键 ----------
+// 早期写死成 CommandOrControl+Shift+M，store 里的 floating.hotkey 形同虚设。
+// 现在按 store 注册，并且**检查注册结果**：组合键被别的软件占用时不能静默失败，
+// 否则用户只会觉得「热键时灵时不灵」。
+const DEFAULT_HOTKEY = 'CommandOrControl+Shift+M';
+let hotkeyAccel = '';        // 当前真正注册上的快捷键（空 = 没注册上或已关闭）
+let hotkeyError = '';
+
+// store 里存的就是 Electron accelerator；空字符串表示用户主动关掉了这个快捷键
+function hotkeyWanted() {
+  const v = (getState().settings.floating || {}).hotkey;
+  return v === undefined || v === null ? DEFAULT_HOTKEY : String(v).trim();
+}
+
+function registerHotkey() {
+  const want = hotkeyWanted();
+  if (hotkeyAccel && hotkeyAccel !== want && globalShortcut.isRegistered(hotkeyAccel)) {
+    try { globalShortcut.unregister(hotkeyAccel); } catch { /* 已失效 */ }
+    hotkeyAccel = '';
+  }
+  if (!want) { // 用户明确关掉：不要偷偷回落到默认键
+    hotkeyError = '';
+    updateTrayMenu();
+    return true;
+  }
+  if (hotkeyAccel === want && globalShortcut.isRegistered(want)) return true;
+  let ok = false;
+  let err = '';
+  try {
+    ok = globalShortcut.register(want, toggleFloat);
+  } catch (e) {
+    ok = false;
+    err = e.message;
+  }
+  if (ok) {
+    hotkeyAccel = want;
+    hotkeyError = '';
+  } else {
+    hotkeyAccel = '';
+    hotkeyError = err || `快捷键 ${want} 被其它程序占用`;
+    console.warn(`[hotkey] ${hotkeyError}`);
+  }
+  updateTrayMenu(); // 注册不上就不要再在托盘菜单里宣传这个快捷键
+  return ok;
+}
+
+// ---------- Windows 通知身份（AppUserModelID） ----------
+// 不改的话：通知卡片上显示的是 "electron.app.Electron"，而不是「工位看盘」。
+// Windows 用 AUMID 去查应用显示名 —— 安装版靠 NSIS 建的开始菜单快捷方式，
+// 但开发态（electron .）和绿色版都没有那个快捷方式，于是原样显示 AUMID。
+// 这里在 HKCU 里登记一次显示名与图标，两种形态就都能显示对了。
+const APP_ID = 'com.gongwei.stocks.desktop';
+
+function ensureToastIdentity() {
+  try {
+    app.setAppUserModelId(APP_ID);
+  } catch { /* 非 Windows 平台没有这个 API */ }
+  if (process.platform !== 'win32') return;
+  try {
+    const { execFile } = require('child_process');
+    const icon = path.join(__dirname, '..', 'build', 'icon.png');
+    const key = `HKCU\\Software\\Classes\\AppUserModelId\\${APP_ID}`;
+    const reg = (name, value) => execFile(
+      'reg.exe',
+      ['add', key, '/v', name, '/t', 'REG_SZ', '/d', value, '/f'],
+      { windowsHide: true },
+      () => { /* 失败就算了，不影响通知本身 */ },
+    );
+    reg('DisplayName', '工位看盘');
+    reg('IconUri', icon);
+  } catch { /* 忽略 */ }
 }
 
 // ---------- 检查更新 ----------
@@ -282,7 +397,10 @@ function fmtPrice(v) {
 function showNotification(title, body) {
   try {
     if (!Notification.isSupported()) return false;
-    new Notification({ title, body }).show();
+    const n = new Notification({ title, body, icon: APP_ICON });
+    // 点通知把主窗口叫出来：摸鱼时看到提醒却找不到窗口很别扭
+    n.on('click', () => showMainWindow());
+    n.show();
     return true;
   } catch {
     return false;
@@ -296,14 +414,14 @@ function notifyHits(hits) {
   if (st.settings.alerts.mergeSameStock) {
     const h = hits[0];
     showNotification(
-      `${h.stockName}触发价格提醒`,
-      `${h.reasons.join('；')}，现价 ${fmtPrice(h.latestPrice)}（${fmtPct(h.changePercent)}）${hits.length > 1 ? `（另有${hits.length - 1}只同时触发）` : ''}`,
+      `${h.stockName} 触发价格提醒`,
+      `${h.reasons.join('；')}　　现价 ${fmtPrice(h.latestPrice)}（${fmtPct(h.changePercent)}）${hits.length > 1 ? `　另有 ${hits.length - 1} 只同时触发` : ''}`,
     );
   } else {
     for (const h of hits.slice(0, 3)) {
       showNotification(
-        `${h.stockName}触发价格提醒`,
-        `${h.reasons.join('；')}，现价 ${fmtPrice(h.latestPrice)}（${fmtPct(h.changePercent)}）`,
+        `${h.stockName} 触发价格提醒`,
+        `${h.reasons.join('；')}　　现价 ${fmtPrice(h.latestPrice)}（${fmtPct(h.changePercent)}）`,
       );
     }
   }
@@ -330,19 +448,11 @@ async function refreshMarket(reason = 'auto') {
 //   东财  主力。走批量接口（一次请求拿全部标的），美股/板块只有它有
 //   新浪  备份。东财抽风时顶上（它一次也能拿全部）
 const QUOTE_PROVIDERS = [
-  ['eastmoney', (stocks) => fetchEastmoney(stocks, { volumeRatioIds: volumeRatioIdsOf(stocks) })],
+  ['eastmoney', fetchEastmoney],
   ['sina', fetchSina],
 ];
 
-// 量比（f50）只有东财单只接口有，而「成交量异动」提醒要用它。
-// 批量接口拿不到，所以只给**开了这类提醒的股票**单独再取一次（通常 0~1 只）。
-function volumeRatioIdsOf(stocks) {
-  const ids = new Set();
-  for (const s of stocks || []) {
-    if (s && s.alert && s.alert.enabled && s.alert.volumeAnomaly) ids.add(s.id);
-  }
-  return ids;
-}
+// 量比（f10）与换手率（f8）批量接口就能拿到，不再需要单独的「补一次单只接口」。
 
 async function doRefreshMarket(reason = 'auto') {
   const gen = ++refreshGen;
@@ -367,7 +477,10 @@ async function doRefreshMarket(reason = 'auto') {
   const errors = [];
   const applyMerge = () => {
     if (gen !== refreshGen) return; // 有更新的一轮在跑，丢弃本轮结果，避免旧数据盖新数据
-    const { rows, source } = mergeQuoteRows(all, outs);
+    const { rows: merged, source } = mergeQuoteRows(all, outs);
+    // 这一轮还没到（另一路还没回，或该路不覆盖这个市场）的行，先用上一轮的值顶住，
+    // 否则界面会闪一下「--」（韩国KOSPI、板块、期货、现货都是这种情况）
+    const rows = carryForward(merged, [...(lastQuotes.stockQuotes || []), ...(lastQuotes.indexQuotes || [])]);
     lastQuotes = {
       stockQuotes: rows.filter((r) => !String(r.stockId).startsWith('index:')),
       indexQuotes: rows.filter((r) => String(r.stockId).startsWith('index:')),
@@ -421,17 +534,21 @@ let usCloseSnapshotDay = '';            // 美股收盘快照已抓过的交易�
 let sessionInfo = { phase: 'closed', day: '', nextChangeAt: 0 };
 let hkSessionInfo = null;               // 港股时段（自选里没有港股时一直是 null）
 let usSessionInfo = null;               // 美股时段（自选里没有美股时一直是 null）
+let krSessionInfo = null;               // 韩股时段（自选里没有韩股/全球指数时一直是 null）
+let krCloseSnapshotDay = '';            // 韩股收盘快照已抓过的交易日
 
 // 时段状态给界面的载荷
 function buildSessionPayload() {
   const cnLabel = describePhase(sessionInfo.phase);
   const hkTrading = !!(hkSessionInfo && hkSessionInfo.trading);
   const usTrading = !!(usSessionInfo && usSessionInfo.trading);
+  const krTrading = !!(krSessionInfo && krSessionInfo.trading);
   // A 股在交易就报 A 股状态；A 股歇着但港股/美股还在交易，报对应市场的状态
   let label = cnLabel;
   if (!sessionInfo.trading) {
     if (hkTrading) label = '港股交易中';
     else if (usTrading) label = '美股交易中';
+    else if (krTrading) label = '韩股交易中';
     else {
       // 都不在交易时，A 股的「未开盘 / 已收盘」比较笼统；
       // 港美股如果是周末或节假日休市，那条信息对持仓更有用（说明价格停在上一交易日）
@@ -445,13 +562,16 @@ function buildSessionPayload() {
   return {
     ...sessionInfo,
     label,
-    trading: !!(sessionInfo.trading || hkTrading || usTrading),
+    trading: !!(sessionInfo.trading || hkTrading || usTrading || krTrading),
     cn: { phase: sessionInfo.phase, label: cnLabel, trading: !!sessionInfo.trading },
     hk: hkSessionInfo
       ? { phase: hkSessionInfo.phase, label: describePhase(hkSessionInfo.phase, 'HK'), trading: !!hkSessionInfo.trading }
       : null,
     us: usSessionInfo
       ? { phase: usSessionInfo.phase, label: describePhase(usSessionInfo.phase, 'US'), trading: !!usSessionInfo.trading }
+      : null,
+    kr: krSessionInfo
+      ? { phase: krSessionInfo.phase, label: describePhase(krSessionInfo.phase, 'KR'), trading: !!krSessionInfo.trading }
       : null,
   };
 }
@@ -472,10 +592,10 @@ async function tick() {
   const st = getState();
   const cfg = st.settings.main || {};
   // 自选里有港股/美股才开对应那条轨：没有就完全走原来的 A 股逻辑，零额外行为
-  const hasHK = (st.stocks || []).some((s) => s.market === 'HK');
-  const hasUS = (st.stocks || []).some((s) => s.market === 'US');
+  // 哪几条市场轨需要开，由 market-hours 的纯函数决定（GLOBAL 会同时开美股与韩股轨）
+  const { hasHK, hasUS, hasKR, hasFUT, hasSPOT } = tracksNeeded(st.stocks || []);
   // 该不该请求、下一次睡多久，全部由纯函数决定（见 common/market-hours.js，有单测覆盖）
-  const plan = planTick(cfg, new Date(), { closeSnapshotDay, hkCloseSnapshotDay, usCloseSnapshotDay, hasHK, hasUS });
+  const plan = planTick(cfg, new Date(), { closeSnapshotDay, hkCloseSnapshotDay, usCloseSnapshotDay, krCloseSnapshotDay, hasHK, hasUS, hasKR, hasFUT, hasSPOT });
 
   if (plan.info) {
     const changed = plan.info.phase !== sessionInfo.phase || plan.info.day !== sessionInfo.day;
@@ -512,12 +632,25 @@ async function tick() {
     broadcastSession();
   }
 
+  // 韩股时段：A 股午休（11:30–13:00）时它还在连续交易，这条轨就是为这种情况开的
+  if (plan.krInfo) {
+    const krChanged = !krSessionInfo
+      || plan.krInfo.phase !== krSessionInfo.phase
+      || plan.krInfo.day !== krSessionInfo.day;
+    krSessionInfo = plan.krInfo;
+    if (krChanged) broadcastSession();
+  } else if (krSessionInfo) {
+    krSessionInfo = null;
+    broadcastSession();
+  }
+
   if (plan.action === 'fetch') {
     await refreshMarket('auto');
   } else if (plan.action === 'snapshot') {
     // A 股、港股、美股的收盘快照各记各的，否则 15:10 抓完 A 股就把港股 16:00 的快照也压掉了
     if (plan.market === 'HK') hkCloseSnapshotDay = plan.hkInfo.day;
     else if (plan.market === 'US') usCloseSnapshotDay = plan.usInfo.day;
+    else if (plan.market === 'KR') krCloseSnapshotDay = plan.krInfo.day;
     else closeSnapshotDay = plan.info.day;
     await refreshMarket('close');
   }
@@ -577,10 +710,53 @@ function framedOptions(opts) {
   };
 }
 
+// 记住主窗口的位置与大小：拖过一次就不用每次都重新调
+function restoreWindowBounds() {
+  const fallback = { width: 440, height: 600 };
+  let wa;
+  try {
+    wa = screen.getPrimaryDisplay().workArea;
+  } catch {
+    return fallback;
+  }
+  const b = getState().settings.main && getState().settings.main.windowBounds;
+  if (!b || !Number.isFinite(b.width) || !Number.isFinite(b.height)) return fallback;
+  // 关键：存下来的尺寸可能比当前屏幕还大（换显示器、改缩放比例、或上次是在更大的屏上拖的），
+  // 启动时直接套用就会出现「窗口比屏幕还大」。一律夹到工作区内。
+  const width = Math.min(Math.max(340, Math.round(b.width)), wa.width);
+  const height = Math.min(Math.max(430, Math.round(b.height)), wa.height);
+  let onScreen = false;
+  try {
+    onScreen = screen.getAllDisplays().some((d) => {
+      const a = d.workArea;
+      return b.x + 120 > a.x && b.x < a.x + a.width - 120
+        && b.y + 60 > a.y && b.y < a.y + a.height - 60;
+    });
+  } catch { onScreen = false; }
+  if (!onScreen || !Number.isFinite(b.x) || !Number.isFinite(b.y)) return { width, height };
+  const x = Math.min(Math.max(Math.round(b.x), wa.x), wa.x + wa.width - width);
+  const y = Math.min(Math.max(Math.round(b.y), wa.y), wa.y + wa.height - height);
+  return { x, y, width, height };
+}
+
+let boundsTimer = null;
+function rememberWindowBounds(win) {
+  if (!win || win.isDestroyed()) return;
+  clearTimeout(boundsTimer);
+  boundsTimer = setTimeout(() => {
+    if (!win || win.isDestroyed()) return;
+    // 铺满/贴靠时不存，否则下次启动会以最大化尺寸打开
+    if (isWinMaximized(win)) return;
+    const st = getState();
+    const b = win.getBounds();
+    st.settings.main.windowBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+    store.set(st); // 静默写盘：不广播，免得每拖一下所有窗口都重绘
+  }, 500);
+}
+
 function createMainWindow() {
   mainWin = new BrowserWindow(framedOptions({
-    width: 420,
-    height: 640,
+    ...restoreWindowBounds(),
     minWidth: 340,
     minHeight: 430,
     title: '工位看盘',
@@ -591,6 +767,7 @@ function createMainWindow() {
   mainWin.once('ready-to-show', () => { if (mainWin && !mainWin.isDestroyed()) mainWin.show(); });
   // 兜底：万一 ready-to-show 没触发，也不能让窗口一直不出现
   setTimeout(() => { if (mainWin && !mainWin.isDestroyed() && !mainWin.isVisible()) mainWin.show(); }, 800);
+  blockSystemMenu(mainWin);
   mainWin.on('close', (e) => {
     // 关闭进托盘，不退出（摸鱼刚需）
     if (!app.quitting) {
@@ -599,8 +776,8 @@ function createMainWindow() {
     }
   });
   mainWin.on('closed', () => { mainWin = null; });
-  mainWin.on('resize', () => scheduleWinState(mainWin));
-  mainWin.on('move', () => scheduleWinState(mainWin));
+  mainWin.on('resize', () => { scheduleWinState(mainWin); rememberWindowBounds(mainWin); });
+  mainWin.on('move', () => { scheduleWinState(mainWin); rememberWindowBounds(mainWin); });
 }
 
 // ---------- 无边框窗口控制 ----------
@@ -687,15 +864,41 @@ let floatReady = false;        // 首帧是否已经画完（ready-to-show）
 let floatSized = false;        // 是否已收到过有效的高度回报
 let floatPendingShow = false;  // 已请求渲染层同步、正等它回报高度后再显示
 
-function workArea() {
-  return screen.getPrimaryDisplay().workArea;
-}
-
 function doShowFloat() {
   if (!floatWin || floatWin.isDestroyed()) return;
   floatPendingShow = false;
   floatRevealed = true;
+  // 被「显示桌面」最小化过：不要依赖 showInactive() 对最小化窗口的行为
+  // （不同 Windows/Electron 组合下不一致），显式 restore() 才是确定的
+  if (floatWin.isMinimized()) floatWin.restore();
+  clampFloatIntoWorkArea();
   if (!floatWin.isVisible()) floatWin.showInactive(); // 不抢焦点，摸鱼时不打断当前操作
+  floatWin.moveTop(); // 置顶窗口之间也有先后：压过其它置顶窗，避免「显示了但被挡住」
+}
+
+// 用户真正看得见的浮窗：最小化不算。isVisible() 只看"是否被 hide()"，
+// 对最小化窗口的返回值依赖平台/版本，所以统一按「可见且未最小化」判断
+function floatShown() {
+  if (!floatWin || floatWin.isDestroyed() || !floatWin.isVisible()) return false;
+  return !floatWin.isMinimized();
+}
+
+// 显示前把窗口夹回最近那块屏的工作区：换显示器 / 改分辨率 / 拔掉外接屏之后，
+// 浮窗可能落在屏幕外，那时 show 了用户也看不见，热键表现就是「打不开」
+function clampFloatIntoWorkArea() {
+  if (!floatWin || floatWin.isDestroyed()) return;
+  const b = floatWin.getBounds();
+  let wa;
+  try {
+    wa = screen.getDisplayMatching(b).workArea;
+  } catch {
+    wa = screen.getPrimaryDisplay().workArea;
+  }
+  const x = Math.min(Math.max(b.x, wa.x), Math.max(wa.x, wa.x + wa.width - b.width));
+  const y = Math.min(Math.max(b.y, wa.y), Math.max(wa.y, wa.y + wa.height - b.height));
+  if (x !== b.x || y !== b.y) {
+    try { floatWin.setPosition(x, y); } catch { /* 窗口正在销毁 */ }
+  }
 }
 
 // 首次显示要同时满足「首帧已绘制」+「尺寸已定好」再 show，否则会先出现空白/旧尺寸再跳一下
@@ -708,7 +911,7 @@ function revealFloat() {
 // 显示一个已创建过的浮窗：先让渲染层用最新数据重算高度，等回报到了再 show。
 // 直接在 show 后渲染/缩放会有一次可见跳动；先同步后显示则全程在隐藏状态下完成。
 function showExistingFloat() {
-  if (!floatWin || floatWin.isDestroyed() || floatWin.isVisible()) return;
+  if (!floatWin || floatWin.isDestroyed() || floatShown()) return;
   if (!floatRevealed) { revealFloat(); return; } // 首次走 ready-to-show 那套
   floatPendingShow = true;
   floatWin.webContents.send('float:sync');
@@ -741,11 +944,20 @@ function createFloatWindow() {
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: false,
+    // 浮窗不可最小化：去掉标题栏最小化按钮与系统菜单项（skipTaskbar 下最小化后
+    // 既没任务栏图标、又容易被误判成"已显示"，等于丢了）。注意「显示桌面」走的
+    // ShowWindow(SW_MINIMIZE) 不看这个开关，真正的兜底是 doShowFloat() 里的 restore()。
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
     hasShadow: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
   floatWin.setOpacity(Number(getState().settings.floating.opacity ?? 88) / 100);
   floatWin.setMenu(null);                 // 无边框窗口不需要系统菜单
+  // 右键落在拖动区（.card 是 -webkit-app-region: drag）时 Windows 会弹系统菜单，
+  // 这里吃掉它、换成浮窗自己的菜单
+  blockSystemMenu(floatWin, showFloatMenu);
   floatWin.loadFile(path.join(__dirname, 'float', 'float.html'));
   // 右键给一套自己的菜单，而不是系统的默认菜单
   floatWin.webContents.on('context-menu', (e) => {
@@ -765,13 +977,18 @@ function createFloatWindow() {
 }
 
 // 浮窗右键菜单
+let floatMenuAt = 0;
 function showFloatMenu() {
   if (!floatWin || floatWin.isDestroyed()) return;
+  // 一次右键可能同时触发 system-context-menu 与 context-menu，去重避免弹两层菜单
+  const now = Date.now();
+  if (now - floatMenuAt < 250) return;
+  floatMenuAt = now;
   const st = getState();
   const menu = Menu.buildFromTemplate([
     { label: '立即刷新', click: () => refreshMarket('manual') },
     { label: '显示主窗口', click: () => showMainWindow() },
-    { label: '设置…', click: () => { showMainWindow(); if (mainWin) mainWin.webContents.send('ui:open-settings'); } },
+    { label: '设置…', click: () => openSettingsWindow() },
     { type: 'separator' },
     { label: '隐藏浮窗（Ctrl+Shift+M）', click: () => hideFloatWindow() },
     {
@@ -802,7 +1019,7 @@ function showMainWindow() {
 
 function toggleFloat() {
   if (floatWin && !floatWin.isDestroyed()) {
-    if (floatWin.isVisible()) {
+    if (floatShown()) {
       hideFloatWindow();
       return;
     }
@@ -834,6 +1051,7 @@ function createChartWindow() {
     icon: APP_ICON,
   }));
   win.loadFile(path.join(__dirname, 'chart', 'chart.html'));
+  blockSystemMenu(win);
   win.on('closed', () => { if (chartWin === win) chartWin = null; });
   win.on('resize', () => scheduleWinState(win));
   win.on('move', () => scheduleWinState(win));
@@ -853,6 +1071,51 @@ function openChartWindow(stock) {
   if (!chartWin.webContents.isLoading()) chartWin.webContents.send('chart:update', chartStock);
 }
 
+// ---------- 主题预览（设置窗口里切主题时实时联动所有窗口） ----------
+// 不落盘：只是把「预览值」推给各窗口的渲染层。保存时 store 才真正变，
+// 关掉设置窗口则推 null 让各窗口回落到 store 里的主题。
+let themePreview = null;
+
+function broadcastThemePreview(theme) {
+  themePreview = theme || null;
+  // 原生层（标题栏/滚动条/输入框）也要跟着预览，否则网页变了、系统控件还是旧色
+  nativeTheme.themeSource = themePreview || ((getState().settings.main && getState().settings.main.theme) || 'system');
+  for (const w of [mainWin, floatWin, chartWin, alertWin, settingsWin]) {
+    if (w && !w.isDestroyed()) w.webContents.send('ui:theme-preview', { theme: themePreview });
+  }
+}
+
+// ---------- 设置独立窗口 ----------
+// 从主窗口的居中弹窗改成独立窗口：桌面软件的做法（属性页 / 设置窗），
+// 也避免 430px 宽的主窗口里塞五组设置还要滚动。
+let settingsWin = null;
+
+function openSettingsWindow() {
+  if (settingsWin && !settingsWin.isDestroyed()) {
+    if (settingsWin.isMinimized()) settingsWin.restore();
+    settingsWin.show();
+    settingsWin.focus();
+    return;
+  }
+  settingsWin = new BrowserWindow(framedOptions({
+    width: 600,
+    height: 430,
+    minWidth: 520,
+    minHeight: 380,
+    title: '设置',
+    icon: APP_ICON,
+  }));
+  settingsWin.loadFile(path.join(__dirname, 'settings', 'index.html'));
+  blockSystemMenu(settingsWin);
+  settingsWin.on('closed', () => {
+    settingsWin = null;
+    // 没保存就关掉：把预览撤销，各窗口回到 store 里的主题
+    if (themePreview) broadcastThemePreview(null);
+  });
+  settingsWin.on('resize', () => scheduleWinState(settingsWin));
+  settingsWin.on('move', () => scheduleWinState(settingsWin));
+}
+
 // ---------- 提醒独立窗口 ----------
 let alertWin = null;
 let alertStock = null;
@@ -867,6 +1130,7 @@ function createAlertWindow() {
     icon: APP_ICON,
   }));
   win.loadFile(path.join(__dirname, 'alert', 'alert.html'));
+  blockSystemMenu(win);
   win.on('closed', () => { if (alertWin === win) alertWin = null; });
   win.on('resize', () => scheduleWinState(win));
   win.on('move', () => scheduleWinState(win));
@@ -885,18 +1149,15 @@ function openAlertWindow(stock) {
   if (!alertWin.webContents.isLoading()) alertWin.webContents.send('alert:update', alertStock);
 }
 
-function createTray() {
-  let trayIcon = nativeImage.createEmpty();
-  try {
-    const img = nativeImage.createFromPath(APP_ICON);
-    if (!img.isEmpty()) trayIcon = img.resize({ width: 16, height: 16 });
-  } catch { /* 用默认空图标兜底 */ }
-  tray = new Tray(trayIcon);
-  const menu = Menu.buildFromTemplate([
+// 托盘菜单：快捷键标签跟着真实注册结果走 —— 注册失败时还写着「Ctrl+Shift+M」，
+// 用户按了没反应只会以为程序坏了
+function trayMenuTemplate() {
+  return [
     { label: '显示主窗口', click: () => showMainWindow() },
-    { label: '显示/隐藏浮窗（Ctrl+Shift+M）', click: toggleFloat },
+    { label: hotkeyAccel ? `显示/隐藏浮窗（${hotkeyAccel}）` : '显示/隐藏浮窗', click: toggleFloat },
     { type: 'separator' },
     { label: '立即刷新', click: () => refreshMarket('manual') },
+    { label: '设置…', click: () => openSettingsWindow() },
     { type: 'separator' },
     {
       label: '退出', click: () => {
@@ -904,14 +1165,75 @@ function createTray() {
         app.quit();
       },
     },
-  ]);
+  ];
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  try { tray.setContextMenu(Menu.buildFromTemplate(trayMenuTemplate())); } catch { /* 托盘已销毁 */ }
+}
+
+function createTray() {
+  let trayIcon = nativeImage.createEmpty();
+  try {
+    const img = nativeImage.createFromPath(APP_ICON);
+    if (!img.isEmpty()) trayIcon = img.resize({ width: 16, height: 16 });
+  } catch { /* 用默认空图标兜底 */ }
+  tray = new Tray(trayIcon);
   tray.setToolTip('工位看盘');
-  tray.setContextMenu(menu);
+  updateTrayMenu();
   tray.on('click', () => {
     if (mainWin && mainWin.isVisible()) mainWin.hide();
     else if (mainWin) mainWin.show();
     else createMainWindow();
   });
+}
+
+// ---------- 列表行的操作（IPC 与右键菜单共用） ----------
+function removeStockById(id) {
+  const st = getState();
+  const before = (st.stocks || []).length;
+  st.stocks = st.stocks.filter((s) => s.id !== id);
+  if (st.stocks.length === before) return false;
+  st.updatedAt = new Date().toISOString();
+  store.set(st);
+  // 彻底清残留：行情缓存 + 提醒冷却里的旧 id，否则界面/托盘还留着影子
+  lastQuotes.stockQuotes = (lastQuotes.stockQuotes || []).filter((q) => q.stockId !== id);
+  alertCooldown.delete(id);
+  priceHistory.delete(id);
+  broadcastStore();
+  broadcastMarket();
+  refreshMarket('manual');
+  return true;
+}
+
+function toggleIndexById(id, on) {
+  if (!INDICES.some((i) => i.id === id)) throw new Error(`未知指数：${id}`);
+  const st = getState();
+  const cur = new Set(st.settings.indices.selected || []);
+  if (on) cur.add(id);
+  else cur.delete(id);
+  st.settings.indices.selected = [...cur];
+  st.updatedAt = new Date().toISOString();
+  store.set(st);
+  // 立刻把缓存里对应指数的行情/元数据同步掉，界面无需等下一次网络刷新
+  const stockId = `index:${id}`;
+  const keep = new Set([...cur].map((x) => `index:${x}`));
+  lastQuotes = {
+    ...lastQuotes,
+    indexMeta: (lastQuotes.indexMeta || []).filter((m) => keep.has(m.stockId)),
+    indexQuotes: (lastQuotes.indexQuotes || []).filter((q) => keep.has(q.stockId)),
+  };
+  if (on) {
+    const def = INDICES.find((i) => i.id === id);
+    if (def && !lastQuotes.indexMeta.some((m) => m.stockId === stockId)) {
+      lastQuotes.indexMeta = [...lastQuotes.indexMeta, { stockId, code: def.code, name: def.name }];
+    }
+  }
+  broadcastMarket();
+  broadcastStore();
+  refreshMarket('manual');
+  return st.settings.indices.selected;
 }
 
 // ---------- IPC ----------
@@ -933,6 +1255,12 @@ function registerIpc() {
       mode: proxyStatus.mode,
       resolved: describeResolvedProxy(proxyStatus.resolved),
       error: proxyStatus.error,
+    },
+    hotkey: {
+      accelerator: hotkeyWanted(),
+      registered: !!hotkeyAccel,
+      disabled: !hotkeyWanted(),
+      error: hotkeyError,
     },
   }));
   ipcMain.handle('proxy:apply', () => applyProxy());
@@ -988,6 +1316,11 @@ function registerIpc() {
   ipcMain.handle('kline:get', (_e, { stock, period, limit } = {}) => fetchKline(stock || {}, period, limit));
   ipcMain.handle('trends:get', (_e, stock) => fetchTrends(stock || {}));
   ipcMain.handle('detail:get', (_e, stock) => fetchStockDetail(stock || {}));
+  ipcMain.handle('settings:open', () => { openSettingsWindow(); return true; });
+  ipcMain.on('settings:preview-theme', (_e, theme) => {
+    const t = theme === 'light' || theme === 'dark' ? theme : 'system';
+    broadcastThemePreview(t);
+  });
   ipcMain.handle('chart:open', (_e, stock) => { openChartWindow(stock); return true; });
   ipcMain.handle('chart:stock', () => chartStock);
   ipcMain.handle('alert:open', (_e, stock) => { openAlertWindow(stock); return true; });
@@ -997,6 +1330,13 @@ function registerIpc() {
     const st = getState();
     const code = String(item.code || '').trim();
     if (!code) throw new Error('代码为空');
+    // 期货的 secid 必须明确（搜索结果或 113.rb2612 形式），否则不知道该取哪个合约
+    if (['FUT', 'SPOT'].includes(item.market) || ['futures', 'spot'].includes(item.securityType)) {
+      const hasSecid = !!(item.sourceIds && item.sourceIds.eastmoney);
+      if (!hasSecid && !/^\d{2,3}\.[A-Za-z0-9]+$/.test(code)) {
+        throw new Error('期货 / 现货请用搜索添加，或输入完整代码（如 113.rb2612、122.XAU）');
+      }
+    }
     const exchange = item.exchange || 'SH';
     const market = item.market || 'CN';
     if (st.stocks.some((s) => s.code === code && s.exchange === exchange)) throw new Error('已在自选中');
@@ -1022,18 +1362,30 @@ function registerIpc() {
     return stock;
   });
 
-  ipcMain.handle('stocks:remove', (_e, id) => {
-    const st = getState();
-    st.stocks = st.stocks.filter((s) => s.id !== id);
-    st.updatedAt = new Date().toISOString();
-    store.set(st);
-    // 彻底清残留：行情缓存 + 提醒冷却里的旧 id，否则界面/托盘还留着影子
-    lastQuotes.stockQuotes = (lastQuotes.stockQuotes || []).filter((q) => q.stockId !== id);
-    alertCooldown.delete(id);
-    priceHistory.delete(id);
-    broadcastStore();
-    broadcastMarket();
-    refreshMarket('manual');
+  ipcMain.handle('stocks:remove', (_e, id) => removeStockById(id));
+
+  // 行右键菜单：交给主进程弹原生菜单（比自绘菜单更像软件，键盘也能操作）
+  ipcMain.handle('stock:menu', (e, id) => {
+    const s = (getState().stocks || []).find((x) => x.id === id);
+    if (!s) return false;
+    const win = BrowserWindow.fromWebContents(e.sender) || mainWin;
+    Menu.buildFromTemplate([
+      { label: '查看 K 线 / 分时', click: () => openChartWindow(s) },
+      { label: '价格提醒…', click: () => openAlertWindow(s) },
+      { type: 'separator' },
+      { label: '复制代码', click: () => clipboard.writeText(String(s.code)) },
+      { type: 'separator' },
+      { label: '从自选中移除', click: () => removeStockById(s.id) },
+    ]).popup({ window: win });
+    return true;
+  });
+  // 指数行右键：直接隐藏（等同于去「选择…」里取消勾选）
+  ipcMain.handle('index:menu', (e, id) => {
+    if (!INDICES.some((i) => i.id === id)) return false;
+    const win = BrowserWindow.fromWebContents(e.sender) || mainWin;
+    Menu.buildFromTemplate([
+      { label: '隐藏该指数', click: () => toggleIndexById(id, false) },
+    ]).popup({ window: win });
     return true;
   });
 
@@ -1074,9 +1426,10 @@ function registerIpc() {
     // 尺寸变化一律在「显示之前」应用：先按真实高度定好，再 show，避免"出现→跳一下"
     if (Math.abs(curH - h) > 2) {
       floatWin.setContentSize(w, h);
-      // 只夹紧垂直位置，水平位置保持用户拖到的地方
+      // 只夹紧垂直位置，水平位置保持用户拖到的地方；
+      // 用「窗口所在的那块屏」而不是主屏，否则副屏上的浮窗会被拽回主屏
       const b = floatWin.getBounds();
-      const wa = workArea();
+      const wa = screen.getDisplayMatching(b).workArea;
       floatWin.setPosition(b.x, Math.min(Math.max(b.y, wa.y), wa.y + wa.height - h));
     }
     if (floatPendingShow) doShowFloat();
@@ -1095,34 +1448,7 @@ function registerIpc() {
 
   // 指数单选原子切换（主进程单线程读改写，前端连点再快也不丢操作；
   // 之前前端先 getStore 再算集合，连点两次必丢一次）
-  ipcMain.handle('indices:toggle', (_e, { id, on }) => {
-    if (!INDICES.some((i) => i.id === id)) throw new Error(`未知指数：${id}`);
-    const st = getState();
-    const cur = new Set(st.settings.indices.selected || []);
-    if (on) cur.add(id);
-    else cur.delete(id);
-    st.settings.indices.selected = [...cur];
-    st.updatedAt = new Date().toISOString();
-    store.set(st);
-    // 立刻把缓存里对应指数的行情/元数据同步掉，界面无需等下一次网络刷新
-    const stockId = `index:${id}`;
-    const keep = new Set([...cur].map((x) => `index:${x}`));
-    lastQuotes = {
-      ...lastQuotes,
-      indexMeta: (lastQuotes.indexMeta || []).filter((m) => keep.has(m.stockId)),
-      indexQuotes: (lastQuotes.indexQuotes || []).filter((q) => keep.has(q.stockId)),
-    };
-    if (on) {
-      const def = INDICES.find((i) => i.id === id);
-      if (def && !lastQuotes.indexMeta.some((m) => m.stockId === stockId)) {
-        lastQuotes.indexMeta = [...lastQuotes.indexMeta, { stockId, code: def.code, name: def.name }];
-      }
-    }
-    broadcastMarket();
-    broadcastStore();
-    refreshMarket('manual');
-    return st.settings.indices.selected;
-  });
+  ipcMain.handle('indices:toggle', (_e, { id, on }) => toggleIndexById(id, on));
 
   ipcMain.handle('settings:update', async (_e, patch) => {
     const st = getState();
@@ -1139,7 +1465,12 @@ function registerIpc() {
     st.updatedAt = new Date().toISOString();
     store.set(st);
     if (patch.network) await applyProxy();
-    if (patch.main && 'theme' in patch.main) applyNativeTheme();
+    if (patch.floating && 'hotkey' in patch.floating) registerHotkey();
+    if (patch.main && 'theme' in patch.main) {
+      // 保存后主题以 store 为准：清掉预览，各窗口自动跟随
+      if (themePreview) broadcastThemePreview(null);
+      applyNativeTheme();
+    }
     if (floatWin && !floatWin.isDestroyed()) {
       floatWin.setOpacity(Number(st.settings.floating.opacity ?? 88) / 100);
       // 只有「位置/宽度」这类布局设置变了才把浮窗挪回设定角落；
@@ -1157,14 +1488,17 @@ function registerIpc() {
       // 之前关掉过浮窗（窗口未创建），这里重新打开设置要能把它建出来
       createFloatWindow();
     }
-    restartPoll();
+    // 设置窗口是即时生效的：只有影响轮询/数据的项才重启调度与补刷一次，
+    // 否则切个通知开关也要打一轮行情，纯浪费。
+    if (patch.main) restartPoll();
     broadcastStore();
-    refreshMarket('manual');
-    return st.settings;
+    if (patch.main || patch.indices || patch.network) refreshMarket('manual');
+    return { settings: st.settings, hotkey: { registered: !!hotkeyAccel, error: hotkeyError } };
   });
 
   ipcMain.handle('notify:test', () => {
-    const ok = showNotification('工位看盘', '提醒通道正常，摸鱼继续，盯盘不误。');
+    // 通知卡片的表头已经是应用名（AppUserModelID），标题再写一遍就重复了
+    const ok = showNotification('提醒通道测试', '通知已送达；价格提醒会以这种形式弹出。');
     return { ok, message: ok ? '' : '当前系统不支持通知，请检查 Windows 通知设置' };
   });
 }
@@ -1176,6 +1510,7 @@ function broadcastStore() {
   if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('store:changed', st);
   if (chartWin && !chartWin.isDestroyed()) chartWin.webContents.send('store:changed', st);
   if (alertWin && !alertWin.isDestroyed()) alertWin.webContents.send('store:changed', st);
+  if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('store:changed', st);
 }
 
 // 启动时先把指数名单广播出去（不等慢速行情回来，界面秒出中文名）
@@ -1198,6 +1533,8 @@ if (!gotLock) {
     }
   });
 
+  ensureToastIdentity();
+
   app.whenReady().then(async () => {
     // 去掉默认应用菜单：否则按 Alt 会弹出原生 File / Edit 菜单条，跟这个托盘小工具不搭
     Menu.setApplicationMenu(null);
@@ -1209,7 +1546,9 @@ if (!gotLock) {
     createMainWindow();
     if (getState().settings.floating.enabled) createFloatWindow();
     createTray();
-    globalShortcut.register('CommandOrControl+Shift+M', toggleFloat);
+    registerHotkey();
+    // 休眠唤醒、锁屏解锁后 Windows 偶发丢掉全局热键，醒来补一次（已注册则跳过）
+    powerMonitor.on('resume', () => { registerHotkey(); });
     startBadgeRotate();
     broadcastIndexMetaNow();
     // 先拉一次（哪怕已收盘，也让界面立刻有上一笔收盘价），再交给交易时段调度

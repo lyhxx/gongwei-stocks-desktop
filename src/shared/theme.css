@@ -1,10 +1,15 @@
 /* 工位看盘 - 共享主题层
  *
- * 四个窗口（主界面 / 浮窗 / K线 / 提醒）共用的设计变量与基础控件。
- * 风格：深色监控面板 —— 深底、等宽数字、信息密度高、克制的描边。
+ * 四个窗口（主界面 / 浮窗 / K线 / 提醒 / 设置）共用的设计变量与基础控件。
+ *
+ * 设计基调：Windows 11 原生工具，而不是网页 dashboard。
+ * - 色板取 Win11 深色/浅色（#1f1f1f / #f3f3f3），不用蓝紫渐变、不用发光；
+ * - 层级靠 1px 发丝线，不靠大圆角卡片和投影；圆角上限 6px（窗口）/3px（控件）；
+ * - 字号 11–12px，行高紧凑（列表行 25px），数字等宽、右对齐、tabular-nums；
+ * - 状态用文字+颜色，不用彩色胶囊承载数据。
  *
  * 注意：
- * - 浅色主题保留原来的红涨绿跌（A股习惯），深色主题把红绿提亮一档以适配深底；
+ * - 浅色主题保留红涨绿跌（A股习惯），深色主题把红绿提亮一档以适配深底；
  * - 数字统一用等宽字体（--font-num），数字跳动时不会左右抖；
  * - [hidden] 全局兜底必须留在这里：.foo{display:grid} 会盖掉浏览器默认的
  *   [hidden]{display:none}，导致「关不上」，用 !important 兜住。
@@ -14,66 +19,77 @@
   color-scheme: light;
 
   /* 底色与面板 */
-  --bg: #eef1f5;
-  --panel: #ffffff;
-  --panel-2: #f6f8fb;
-  --panel-3: #eef2f7;
-  --line: #dce3ec;
-  --line-soft: #e9eef4;
+  --bg: #f3f3f3;
+  --panel: #fbfbfb;
+  --panel-2: #f0f0f0;
+  --panel-3: #e6e6e6;
+  --line: #d2d2d2;
+  --line-soft: #e3e3e3;
+  --field: #ffffff;
+  --row-alt: #f7f7f7;
 
   /* 文字 */
-  --text: #16202b;
-  --muted: #66768a;
-  --dim: #8b99ab;
+  --text: #1a1a1a;
+  --muted: #5f5f5f;
+  --dim: #8a8a8a;
 
   /* 涨跌（红涨绿跌） */
-  --up: #d92d20;
-  --down: #079455;
-  --up-soft: #fdeceb;
-  --down-soft: #e7f6ef;
+  --up: #c42b1c;
+  --down: #0f7b4f;
+  --up-soft: #fbe9e7;
+  --down-soft: #e6f4ec;
 
   /* 主色与状态 */
-  --accent: #2f6fed;
-  --accent-soft: #e8effe;
-  --warn: #b5761b;
-  --warn-soft: #fdf3e2;
+  --accent: #0f6cbd;
+  --accent-soft: #e5f1fb;
+  /* 价格跳动高亮：变动瞬间的底色，几百毫秒淡出 */
+  --tick-up-bg: rgba(196, 43, 28, .20);
+  --tick-down-bg: rgba(15, 123, 79, .20);
+  --warn: #9a6700;
+  --warn-soft: #fff4ce;
 
   /* 窗口框架 */
-  --win-radius: 12px;
-  --win-title-h: 34px;
-  --shadow: 0 2px 18px rgba(15, 23, 42, .22);
-  --shadow-pop: 0 14px 40px rgba(15, 23, 42, .26);
+  --win-radius: 6px;
+  --win-title-h: 32px;
+  --chrome-bar: #eaeaea;
+  --shadow: 0 1px 3px rgba(0, 0, 0, .18);
+  --shadow-pop: 0 4px 16px rgba(0, 0, 0, .18);
 
-  --font-ui: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
-  --font-num: "Cascadia Mono", "Consolas", ui-monospace, "SF Mono", monospace;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-num: "Cascadia Mono", "Consolas", ui-monospace, monospace;
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #0b0f14;
-  --panel: #131a23;
-  --panel-2: #18212c;
-  --panel-3: #1e2833;
-  --line: #222d3b;
-  --line-soft: #1a2430;
+  --bg: #1f1f1f;
+  --panel: #1f1f1f;
+  --panel-2: #272727;
+  --panel-3: #2f2f2f;
+  --line: #3a3a3a;
+  --line-soft: #2c2c2c;
+  --field: #171717;
+  --row-alt: #232323;
 
-  --text: #d8e2ec;
-  --muted: #7b8a9b;
-  --dim: #576678;
+  --text: #e8e8e8;
+  --muted: #9d9d9d;
+  --dim: #7a7a7a;
 
-  --up: #ff5c5c;
-  --down: #1fc97d;
-  --up-soft: #2a1618;
-  --down-soft: #10251c;
+  --up: #ff5f5f;
+  --down: #28c98a;
+  --up-soft: #3a2020;
+  --down-soft: #14322a;
 
-  --accent: #4d9bff;
-  --accent-soft: #14273f;
-  --warn: #e3a13c;
-  --warn-soft: #2a2113;
+  --accent: #4cc2ff;
+  --accent-soft: #1c3240;
+  --tick-up-bg: rgba(255, 95, 95, .24);
+  --tick-down-bg: rgba(40, 201, 138, .22);
+  --warn: #f0b429;
+  --warn-soft: #33290f;
 
-  --shadow: 0 2px 20px rgba(0, 0, 0, .62);
-  --shadow-pop: 0 16px 44px rgba(0, 0, 0, .66);
+  --chrome-bar: #202020;
+  --shadow: 0 1px 3px rgba(0, 0, 0, .5);
+  --shadow-pop: 0 4px 18px rgba(0, 0, 0, .55);
 }
 
 /* ---------- 基础 ---------- */
@@ -86,99 +102,109 @@ html, body { margin: 0; padding: 0; height: 100%; }
 
 body {
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: 12px;
   color: var(--text);
   background: var(--bg);
   /* 页面本身不滚动：滚动交给窗口内部的内容容器，避免出现两层滚动条 */
   overflow: hidden;
-  transition: background-color .18s ease, color .18s ease;
-  -webkit-font-smoothing: antialiased;
 }
 
 /* 数字统一等宽，价格跳动时不会左右晃 */
 .num, .price, .pill, .idx-price, .idx-pct, .kt-row b, .ki b { font-variant-numeric: tabular-nums; }
-.price, .idx-price, .pill, .kt-row b { font-family: var(--font-num); }
+.price, .idx-price, .pill { font-family: var(--font-num); }
 
 /* ---------- 控件 ---------- */
 button, select, input, textarea {
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text);
 }
 button, select {
   border: 1px solid var(--line);
   background: var(--panel-2);
-  border-radius: 7px;
-  padding: 5px 11px;
+  border-radius: 3px;
+  padding: 4px 12px;
   cursor: pointer;
-  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
 }
-button:hover:not(:disabled), select:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
-button:disabled { opacity: .5; cursor: default; }
-button.danger { background: var(--up-soft); border-color: var(--up); color: var(--up); }
+button:hover:not(:disabled), select:hover { background: var(--panel-3); border-color: var(--line); }
+button:active:not(:disabled) { background: var(--panel-3); }
+button:disabled { opacity: .45; cursor: default; }
+button.danger { background: transparent; border-color: var(--line); color: var(--up); }
+button.danger:hover:not(:disabled) { background: var(--up-soft); border-color: var(--up); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.primary:hover:not(:disabled) { filter: brightness(1.1); color: #fff; }
-button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
 
 input[type="text"], input[type="number"], input:not([type]) {
   border: 1px solid var(--line);
-  background: var(--panel);
-  border-radius: 7px;
-  padding: 5px 9px;
+  background: var(--field);
+  border-radius: 3px;
+  padding: 3px 7px;
   color: var(--text);
   min-width: 0;
 }
 input::placeholder { color: var(--dim); }
 input[type="checkbox"] { accent-color: var(--accent); }
+select { padding: 3px 6px; }
 
-/* 开关（设置弹窗 / 提醒窗口共用） */
-.switch { position: relative; display: inline-block; width: 36px; height: 20px; flex: none; }
+/* 开关（设置 / 提醒窗口共用）：Win11 风格，比网页 toggle 更小更平 */
+.switch { position: relative; display: inline-block; width: 32px; height: 18px; flex: none; }
 .switch input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
 .switch .track {
   position: absolute; inset: 0; cursor: pointer;
   background: var(--panel-3);
   border: 1px solid var(--line);
   border-radius: 999px;
-  transition: background-color .16s ease, border-color .16s ease;
 }
 .switch .track::after {
   content: ""; position: absolute; top: 2px; left: 2px;
-  width: 14px; height: 14px; border-radius: 50%;
+  width: 12px; height: 12px; border-radius: 50%;
   background: var(--muted);
-  transition: transform .16s ease, background-color .16s ease;
 }
 .switch input:checked + .track { background: var(--accent); border-color: var(--accent); }
-.switch input:checked + .track::after { transform: translateX(16px); background: #fff; }
-.switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch input:checked + .track::after { transform: translateX(14px); background: #fff; }
+.switch input:focus-visible + .track { outline: 1px solid var(--accent); outline-offset: 2px; }
 
-/* ---------- 滚动条 ---------- */
+/* ---------- 滚动条：细、方、悬停才变色（Win11 观感） ---------- */
 /* 不要写 scrollbar-width / scrollbar-color —— Chromium 收到标准属性会忽略下面这套 ::-webkit-scrollbar */
-::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
   background: var(--line);
-  border-radius: 9px;
+  border-radius: 5px;
   border: 3px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: content-box; }
 ::-webkit-scrollbar-button, ::-webkit-scrollbar-corner { display: none; width: 0; height: 0; background: transparent; }
 
+/* ---------- 价格跳动高亮（四个窗口共用） ---------- */
+.tick-up { animation: tick-up-flash .42s ease-out; }
+.tick-down { animation: tick-down-flash .42s ease-out; }
+@keyframes tick-up-flash { 0% { background-color: var(--tick-up-bg); } 100% { background-color: transparent; } }
+@keyframes tick-down-flash { 0% { background-color: var(--tick-down-bg); } 100% { background-color: transparent; } }
+/* 系统开了「减少动态效果」就不闪 */
+@media (prefers-reduced-motion: reduce) {
+  .tick-up, .tick-down { animation: none; }
+}
+
 /* ---------- 涨跌色 ---------- */
 .pct-up { color: var(--up); }
 .pct-down { color: var(--down); }
+.pct-flat { color: var(--muted); }
 .up { color: var(--up); }
 .down { color: var(--down); }
 
-/* ---------- toast ---------- */
+/* ---------- toast：像系统提示条，不是网页 snackbar ---------- */
 #toast {
-  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(10px);
+  position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%) translateY(6px);
   z-index: 9000; max-width: 88%;
-  padding: 8px 14px; border-radius: 9px;
-  background: var(--panel); color: var(--text);
+  padding: 6px 12px; border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
   border: 1px solid var(--line);
   box-shadow: var(--shadow-pop);
-  font-size: 12px; opacity: 0; pointer-events: none;
-  transition: opacity .18s ease, transform .18s ease;
+  font-size: 11.5px; opacity: 0; pointer-events: none;
+  transition: opacity .12s linear, transform .12s linear;
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }

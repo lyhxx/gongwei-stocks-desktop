@@ -1,14 +1,13 @@
 /* 工位看盘 - 共享窗口装饰层（无边框窗口）
  *
- * 四个窗口（主界面 / K线 / 提醒，以及未来的浮窗）共用同一套外壳：
+ * 主界面 / K线 / 提醒 / 设置 四个窗口共用同一套外壳：
  *   body.framed  →  窗口本体透明
  *   .win         →  真正有颜色、有圆角的内容壳
- *   .win-title   →  自绘标题栏（拖拽区 + 窗口按钮）
+ *   .win-title   →  自绘标题栏（拖动区 + 窗口按钮），高度 32px，模仿 Win11 标题栏
  *   .win-resize  →  8 向缩放手柄
  *
  * 为什么没有阴影：transparent 窗口的绘制范围就是窗口矩形，box-shadow 溢出部分会被直接裁掉。
- * 早先留了 14px 透明边距当阴影画布，结果 18px 的阴影被裁成一圈生硬的暗边，
- * 看着像「窗口外面糊了一块」。索性去掉 —— 窗口 = 内容，边缘只留 1px 描边。
+ * 窗口 = 内容，边缘只留 1px 描边（详见 docs/DEVELOPMENT.md）。
  */
 
 body.framed {
@@ -30,7 +29,7 @@ html.win-maximized .win {
   border-width: 0;
 }
 
-/* ---------- 标题栏 ---------- */
+/* ---------- 标题栏（32px，Win11 比例） ---------- */
 .win-title {
   flex: none;
   position: relative;
@@ -39,10 +38,10 @@ html.win-maximized .win {
   height: var(--win-title-h);
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 0 0 12px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line-soft);
+  gap: 8px;
+  padding: 0 0 0 10px;
+  background: var(--chrome-bar);
+  border-bottom: 1px solid var(--line);
   -webkit-app-region: drag;
   user-select: none;
 }
@@ -54,54 +53,67 @@ html.win-maximized .win {
 .win-title .no-drag { -webkit-app-region: no-drag; }
 
 .win-title .title-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.win-title .title-center { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; justify-content: flex-end; }
-.win-title .title-right { display: flex; align-items: center; gap: 6px; }
+.win-title .title-center { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; justify-content: flex-end; }
+.win-title .title-right { display: flex; align-items: center; gap: 2px; }
 
-.app-name { font-size: 12px; font-weight: 700; letter-spacing: .4px; color: var(--text); }
-.title-sub { font-size: 11px; color: var(--dim); }
+.app-name { font-size: 12px; font-weight: 600; letter-spacing: .2px; color: var(--text); }
+.title-sub { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
 
-/* 标题栏上的状态胶囊（交易中 / 午间休市 …） */
+/* 标题栏上的交易时段状态：文字 + 状态点，不再是彩色胶囊 */
 .pill-session {
-  font-size: 11px; font-weight: 700;
-  padding: 2px 8px; border-radius: 999px;
-  background: var(--panel-3); color: var(--muted);
-  border: 1px solid var(--line);
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; color: var(--muted);
   white-space: nowrap;
 }
-.pill-session.live { background: var(--down-soft); color: var(--down); border-color: transparent; }
-.pill-session.rest { background: var(--panel-3); color: var(--muted); }
-.pill-session.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+.pill-session::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--dim); flex: none;
+}
+.pill-session.live { color: var(--text); }
+.pill-session.live::before { background: var(--down); }
+.pill-session.warn { color: var(--warn); }
+.pill-session.warn::before { background: var(--warn); }
+.pill-session.rest { color: var(--dim); }
+.pill-session.rest::before { background: var(--dim); }
 
-/* 呼吸状态灯 */
+/* 呼吸状态灯（点它看诊断） */
 .live-dot {
-  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
   background: var(--dim);
+  cursor: pointer;
 }
-.live-dot.ok { background: var(--down); box-shadow: 0 0 0 3px var(--down-soft); }
-.live-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.live-dot.ok { background: var(--down); }
+.live-dot.warn { background: var(--warn); }
 .live-dot.idle { background: var(--dim); }
-.live-dot.live { background: var(--down); animation: dot-breathe 2.4s ease-in-out infinite; }
-/* 状态灯在标题栏里是可点的（点开看诊断），要给键盘用户一个焦点提示 */
-.live-dot:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 50%; }
-.live-dot:hover { box-shadow: 0 0 0 3px var(--accent-soft); }
-@keyframes dot-breathe {
-  0%, 100% { box-shadow: 0 0 0 0 var(--down-soft); }
-  50% { box-shadow: 0 0 0 4px transparent; }
-}
+.live-dot.live { background: var(--down); }
+.live-dot:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.live-dot:hover { box-shadow: 0 0 0 3px var(--panel-3); }
 
-/* ---------- 窗口按钮 ---------- */
-.win-btns { display: flex; align-items: center; -webkit-app-region: no-drag; margin-left: 4px; }
+/* ---------- 窗口按钮（46×32，与 Win11 caption 一致） ---------- */
+.win-btns { display: flex; align-items: stretch; -webkit-app-region: no-drag; margin-left: 4px; }
 .win-btns button {
-  width: 42px; height: var(--win-title-h);
+  width: 46px; height: var(--win-title-h);
   border: none; background: transparent; border-radius: 0;
   color: var(--muted);
   display: grid; place-items: center;
   padding: 0;
-  font-size: 13px; line-height: 1;
+  font-size: 12px; line-height: 1;
 }
 .win-btns button:hover { background: var(--panel-3); color: var(--text); }
-.win-btns button.close:hover { background: #e5484d; color: #fff; }
-.win-btns button svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.2; }
+.win-btns button.close:hover { background: #c42b1c; color: #fff; }
+.win-btns button svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.1; }
+
+/* ---------- 标题栏/工具条上的小图标按钮 ---------- */
+.icon-btn {
+  width: 26px; height: 24px; padding: 0;
+  border: none; background: transparent; border-radius: 3px;
+  display: grid; place-items: center;
+  color: var(--muted);
+  -webkit-app-region: no-drag;
+}
+.icon-btn:hover { background: var(--panel-3); color: var(--text); }
+.icon-btn:active { background: var(--line); }
+.icon-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.2; }
 
 /* ---------- 缩放手柄 ---------- */
 /* 窗口 = 内容，手柄就压在内容最外圈（4px）。

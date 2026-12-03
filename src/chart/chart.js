@@ -15,8 +15,9 @@ const PERIOD_LABEL = { trend: '分时', day: '日K', week: '周K', month: '月K'
 const MA_COLORS = ['#e8a33d', '#4a90e2', '#b06bd6', '#3bbf9a'];
 
 // ---------- 主题 / 工具 ----------
+let themePreview = null; // 设置窗口里的主题预览（不落盘）
 function applyTheme() {
-  const t = (state && state.settings && state.settings.main && state.settings.main.theme) || 'system';
+  const t = themePreview || (state && state.settings && state.settings.main && state.settings.main.theme) || 'system';
   const dark = t === 'dark' || (t !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 }
@@ -370,8 +371,16 @@ async function load(opts = {}) {
     }
   } catch (e) {
     if (my !== seq) return;
-    $('klineInfo').innerHTML = `<span class="ki ki-err"><i>${PERIOD_LABEL[period]}</i><b>${e.message}</b></span>`;
+    $('klineInfo').innerHTML = `<span class="ki ki-err"><i>${PERIOD_LABEL[period]}</i><b>${cleanErr(e.message)}</b></span>`;
   }
+}
+
+// ipcRenderer.invoke 的 reject 会被包一层 "Error invoking remote method 'kline:get': Error: ..."，
+// 直接把这句话糊到界面上太难看了，剥掉只留原因
+function cleanErr(msg) {
+  return String(msg || '')
+    .replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')
+    .replace(/^Error:\s*/, '') || '未知错误';
 }
 
 function setTitle() {
@@ -383,21 +392,38 @@ async function loadDetail(s) {
   try {
     const d = await window.gongwei.getDetail(s);
     const dec = Number.isInteger(d.decimals) ? d.decimals : 2;
-    const num = (v) => (Number.isFinite(v) ? v.toFixed(dec) : '--');
+    // decimals === null（期货）：按接口给的原样显示，不补零
+    const num = (v) => (!Number.isFinite(v) ? '--' : (d.decimals === null ? String(v) : v.toFixed(dec)));
     const cls = (v) => (Number.isFinite(v) && Number.isFinite(d.preClose) && v < d.preClose ? 'pct-down' : 'pct-up');
-    const vol = Number.isFinite(d.volume) ? (d.volume / 1e4).toFixed(2) + '万手' : '--';
-    const amt = Number.isFinite(d.amount) ? (d.amount / 1e8).toFixed(2) + '亿' : '--';
+    // 成交量单位跟着品种走：A 股/板块的 f5 是「手」，港美股是「股」；
+    // 指数（韩国 KOSPI、东财板块等）没有「手」的概念，只写量级。
+    // （早期一律写「万手」，美股 3079万手 实际是 3079万股）
+    const isIndex = (stock && stock.securityType === 'index')
+      || (stock && (stock.market === 'KR' || stock.market === 'GLOBAL'));
+    const volUnit = isIndex ? '' : (stock && (stock.market === 'HK' || stock.market === 'US') ? '股' : '手');
+    // 量级自适应：期货一手只有几百手、小盘股成交额不到一亿，写死「万手 / 亿」会变成 0.03万手 / 0.10亿
+    const volText = (v) => (v >= 1e4 ? (v / 1e4).toFixed(2) + '万' + volUnit : v + volUnit);
+    const amtText = (v) => (v >= 1e8 ? (v / 1e8).toFixed(2) + '亿' : (v / 1e4).toFixed(2) + '万');
+    // 现货（XAU/XAG 等）没有成交量，接口给 0，显示成「0手」是噪音，按缺失处理
+    const isSpot = !!(stock && stock.securityType === 'spot');
+    const volNum = isSpot && !(d.volume > 0) ? NaN : d.volume;
+    const vol = Number.isFinite(volNum) ? volText(volNum) : '--';
+    const amt = Number.isFinite(d.amount) ? amtText(d.amount) : '--';
     const turn = Number.isFinite(d.turnover) ? d.turnover.toFixed(2) + '%' : '--';
     const cell = (label, val, klass) => `<span class="ki"><i>${label}</i><b class="${klass || ''}">${val}</b></span>`;
-    box.innerHTML = cell('今开', num(d.open), cls(d.open))
-      + cell('昨收', num(d.preClose), '')
-      + cell('今高', num(d.high), cls(d.high))
-      + cell('今低', num(d.low), cls(d.low))
-      + cell('成交量', vol, '')
-      + cell('成交额', amt, '')
-      + cell('换手率', turn, '');
+    // 指数常常没有成交额 / 换手率（接口给 null），这种情况直接不显示这一格，别留一排「--」
+    const cells = [
+      ['今开', num(d.open), cls(d.open)],
+      ['昨收', num(d.preClose), ''],
+      ['今高', num(d.high), cls(d.high)],
+      ['今低', num(d.low), cls(d.low)],
+      ['成交量', vol, ''],
+      ['成交额', amt, ''],
+      ['换手率', turn, ''],
+    ].filter(([label, val]) => val !== '--' || label.startsWith('今') || label === '昨收');
+    box.innerHTML = cells.map(([label, val, klass]) => cell(label, val, klass)).join('');
   } catch (e) {
-    box.innerHTML = '<span class="ki ki-err"><i>明细</i><b>加载失败</b></span>';
+    box.innerHTML = `<span class="ki ki-err"><i>明细</i><b>加载失败：${cleanErr(e.message)}</b></span>`;
   }
   // 明细填充后容器高度变了，等一帧等布局稳定再按像素重设
   setTimeout(() => sizeChartEl(), 0);
@@ -449,6 +475,8 @@ async function boot() {
     if (b) selectPeriod(b.dataset.period);
   };
   window.gongwei.onStore((s) => { state = s; applyTheme(); if (lastData) draw(lastData, lastKind, true); });
+  // 预览主题时要重绘：ECharts 的颜色是画上去的，只换 CSS 变量不会变
+  window.gongwei.onThemePreview((t) => { themePreview = t || null; applyTheme(); if (lastData) draw(lastData, lastKind, true); });
   window.gongwei.onChartUpdate((s) => { if (s) { stock = s; load(); loadDetail(s); } });
   window.addEventListener('resize', () => { sizeChartEl(); });
   window.addEventListener('beforeunload', stopAutoRefresh);

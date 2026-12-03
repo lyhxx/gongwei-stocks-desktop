@@ -9,10 +9,6 @@
 
 const EASTMONEY_UT = 'fa5fd1943c7b386f172d6893dbfba10b';
 const EASTMONEY_HOSTS = ['push2.eastmoney.com', 'push2delay.eastmoney.com'];
-// 只请求真正会用到的字段（现价/开高低/昨收/名称/精度/涨跌/量/量比），字段越少响应体越小
-const EASTMONEY_FIELDS = [
-  'f43', 'f44', 'f45', 'f46', 'f47', 'f50', 'f58', 'f59', 'f60', 'f152', 'f169', 'f170',
-].join(',');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 // 请求统一走 common/http.js：应用内会被换成 Electron 的 net.fetch（走系统代理/PAC），
@@ -34,16 +30,6 @@ function decimalsOf(v) {
   const n = typeof v === 'number' ? v : Number(String(v).trim());
   return Number.isInteger(n) && n >= 0 && n <= 6 ? n : undefined;
 }
-// 精度优先取 f59，缺省时退回 f152，再退回港股 1000 / 其余 100
-// （f152 是东财的备用精度字段，早年只写了签名没用上，导致缺 f59 时精度会算错）
-function scaleFor(stock, f59, f152) {
-  const a = decimalsOf(f59);
-  if (a !== undefined) return 10 ** a;
-  const b = decimalsOf(f152);
-  if (b !== undefined) return 10 ** b;
-  if (stock.market === 'HK') return 1000;
-  return 100;
-}
 function pct100(v) {
   if (typeof v === 'number') return v / 100;
   const n = Number(String(v ?? '').replace(/,/g, ''));
@@ -58,8 +44,18 @@ function eastmoneySecid(stock) {
   if (stock.sourceIds && stock.sourceIds.eastmoney) return stock.sourceIds.eastmoney;
   const market = stock.market || guessMarket(stock.code);
   let prefix;
+  if (market === 'SPOT') {
+    return /^\d{2,3}\.[A-Za-z0-9]+$/.test(stock.code || '') ? stock.code : '';
+  }
+  if (market === 'FUT') {
+    // 期货的 secid 不能靠推断：同一个品种在不同交易所、不同月份都是不同 secid，
+    // 只认搜索结果给的（sourceIds），或用户直接输入的 113.rb2612 这种完整形式
+    return /^\d{2,3}\.[A-Za-z0-9]+$/.test(stock.code || '') ? stock.code : '';
+  }
   if (market === 'BOARD') prefix = '90';       // 东方财富板块：90.BK0475
   else if (market === 'HK') prefix = '116';
+  // 韩股与全球指数在东财都是 100.*（韩国KOSPI = 100.KS11）
+  else if (market === 'KR' || market === 'GLOBAL') prefix = '100';
   // 美股：市场号跟着交易所走（105 纳斯达克 / 106 纽交所 / 107 AMEX）。
   // 写死 100 是错的 —— 东财根本没有 100 这个美股市场号，请求会返回 rc:100 空数据
   else if (market === 'US') prefix = US_SECID_PREFIX[usSuffixOf(stock)] || '105';
@@ -70,6 +66,7 @@ function eastmoneySecid(stock) {
 function guessMarket(code) {
   const c = String(code || '').trim();
   if (/^bk\d{4}$/i.test(c)) return 'BOARD';
+  if (/^(KS11|KOSPI|KOSPI200|KS200|KOSDAQ)$/i.test(c)) return 'KR';
   if (/^\d{5}$/.test(c)) return 'HK';
   if (/^(5|6|9)\d{5}$/.test(c) || /^(0|1|2|3)\d{5}$/.test(c) || /^(4|8)\d{5}$/.test(c)) return 'CN';
   return 'US';
@@ -80,12 +77,30 @@ function marketFromSuggest(item) {
   const quoteId = String(item.QuoteID || '');
   const head = Number(quoteId.split('.')[0]);
   const classify = String(item.Classify || '').toLowerCase();
+  // 期货：113 上期所 / 114 大商所 / 115 郑商所 / 142 上期能源 / 220 中金所 / 225 广期所 / 101 COMEX / 102 NYMEX / 103 CBOT / 112 IPE。
+  // 注意广期所的 Classify 是 'GFEX'，所以还要按市场号兜一层，否则会掉进「美股」分支。
+  if (FUT_MARKET_NUMS.has(head) || classify.includes('futures')) {
+    return { market: 'FUT', exchange: FUT_EXCHANGES[head] || 'FUT' };
+  }
+  // 现货：118 上金所 / 122 金银美元 / 123 港伦敦金银（Classify 分别是 SGE / FORPM / HKPM）
+  if (SPOT_MARKET_NUMS.has(head) || /forpm|hkpm|sge/.test(classify)) {
+    return { market: 'SPOT', exchange: SPOT_EXCHANGES[head] || 'SPOT' };
+  }
   if (classify === 'hk') return { market: 'HK', exchange: 'HKEX' };
   // 东方财富板块：QuoteID 形如 90.BK0475，Classify=BK
   if (classify === 'bk' || head === 90) return { market: 'BOARD', exchange: 'BOARD' };
   if (head === 116) return { market: 'HK', exchange: 'HKEX' };
+  // 140/141 是期货期权：不支持，标记成 GLOBAL 避免被当成美股（搜索结果里已过滤）
+  if (head === 140 || head === 141) return { market: 'GLOBAL', exchange: 'OPT' };
+  // 100 是全球指数（韩国KOSPI / 日经 / 道指…），不能当美股：美股只有 105/106/107/153
+  if (head === 100) {
+    const idxCode = String(item.Code || quoteId.split('.')[1] || '');
+    return /^(KS11|KOSPI|KOSPI200|KS200|KOSDAQ)$/i.test(idxCode)
+      ? { market: 'KR', exchange: 'KRX' }
+      : { market: 'GLOBAL', exchange: 'GLOBAL' };
+  }
   // 美股：105 纳斯达克 / 106 纽交所 / 107 AMEX / 153 OTCBB(场外)
-  if (head === 100 || head === 105 || head === 106 || head === 107 || head === 153) {
+  if (head === 105 || head === 106 || head === 107 || head === 153) {
     return { market: 'US', exchange: 'OTHER_US' };
   }
   if (classify.includes('usstock')) return { market: 'US', exchange: 'OTHER_US' };
@@ -104,6 +119,31 @@ function marketFromSuggest(item) {
 // 腾讯/新浪代码规则：sh600000 / sz000001 / bj899050 / hk00700
 // 注意港股前缀是 hk（不是 hkex），美股是 us
 const EXCHANGE_PREFIX = { SH: 'sh', SZ: 'sz', BJ: 'bj', HKEX: 'hk', HK: 'hk', OTHER_US: 'us' };
+
+// 期货市场号 → 交易所名（只用于展示与去重，取数一律用 sourceIds 里的 secid）
+const FUT_EXCHANGES = {
+  113: 'SHFE', 114: 'DCE', 115: 'CZCE', 142: 'INE', 220: 'CFFEX', 225: 'GFEX',
+  101: 'COMEX', 102: 'NYMEX', 103: 'CBOT', 112: 'IPE',
+};
+// 期货市场号集合：不能只靠 Classify 判断（广期所返回的是 'GFEX' 而不是 'Futures'）
+const FUT_MARKET_NUMS = new Set(Object.keys(FUT_EXCHANGES).map(Number));
+
+// 现货市场：118 上金所（AU9999/AG999）/ 122 金银美元（XAU/XAG）/ 123 港伦敦金银（HLAU/HLSI）
+const SPOT_EXCHANGES = { 118: 'SGE', 122: 'FORPM', 123: 'HKPM' };
+const SPOT_MARKET_NUMS = new Set(Object.keys(SPOT_EXCHANGES).map(Number));
+
+// 「113.rb2612」「122.XAU」这类完整 secid → 市场
+function marketOfSecid(secid) {
+  const m = /^(\d{2,3})\./.exec(String(secid || ''));
+  if (!m) return null;
+  const head = Number(m[1]);
+  if (FUT_MARKET_NUMS.has(head)) return { market: 'FUT', exchange: FUT_EXCHANGES[head] };
+  if (SPOT_MARKET_NUMS.has(head)) return { market: 'SPOT', exchange: SPOT_EXCHANGES[head] };
+  return null;
+}
+
+// 常见现货符号：单独输入时不能当美股代码（XAU 不是股票，是黄金/美元）
+const SPOT_SYMBOLS = /^(XAU|XAG|XPT|XPD|XAUUSD|XAGUSD|XPTUSD|XPDUSD)$/i;
 
 // 美股交易所后缀 → 东方财富 secid 前缀
 // 东财美股市场号：105=纳斯达克 106=纽交所 107=美国交易所(AMEX/ARCA) 153=OTCBB(场外)
@@ -148,6 +188,8 @@ const usSecidCache = new Map(); // code -> 已确认可用的 secid（如 107.TC
 function eastmoneySecidCandidates(stock) {
   if (stock.sourceIds && stock.sourceIds.eastmoney) return [stock.sourceIds.eastmoney];
   const market = stock.market || guessMarket(stock.code);
+  // 期货没有 secid 线索时不要瞎猜（猜错会拿到别的合约的数据）
+  if (market === 'FUT') { const one = eastmoneySecid(stock); return one ? [one] : []; }
   if (market !== 'US') return [eastmoneySecid(stock)];
   const cached = usSecidCache.get(String(stock.code).toUpperCase());
   const primary = cached || eastmoneySecid(stock);
@@ -180,55 +222,6 @@ async function withSecidFallback(stock, fn) {
   throw lastErr || new Error('no secid candidate worked');
 }
 
-async function fetchOneEastmoney(stock) {
-  const candidates = eastmoneySecidCandidates(stock);
-  let lastErr = null;
-  for (const host of EASTMONEY_HOSTS) {
-    for (const secid of candidates) {
-      const url = `https://${host}/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=${EASTMONEY_FIELDS}&ut=${EASTMONEY_UT}&fltt=1&invt=2&_=${Date.now()}`;
-      try {
-        // 单 host 4 秒超时：被墙时双 host 最多卡 8 秒，不再 16 秒+
-        const res = await fetchWithTimeout(url, {
-          headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
-        }, 4000);
-        if (!res.ok) throw new Error(`eastmoney http ${res.status}`);
-        const data = await res.json();
-        const r = data && data.data;
-        // 请求通了但没数据 → 多半是美股市场号猜错了，换下一个候选继续试
-        if (!r || typeof r !== 'object' || r.f43 == null) {
-          lastErr = emptyDataError('eastmoney empty data');
-          continue;
-        }
-        if (stock.market === 'US') usSecidCache.set(String(stock.code).toUpperCase(), secid);
-        const scale = scaleFor(stock, r.f59, r.f152);
-        const price = numScale(r.f43, scale);
-        const preClose = numScale(r.f60, scale);
-        const change = numScale(r.f169, scale);
-        const changePercent = pct100(r.f170);
-        const name = typeof r.f58 === 'string' && r.f58 ? r.f58 : stock.name;
-        // 展示精度同样优先 f59，其次 f152，最后按品种兜底（基金/可转债 3 位）
-        const f59 = decimalsOf(r.f59);
-        const f152 = decimalsOf(r.f152);
-        const decimals = f59 !== undefined ? f59 : (f152 !== undefined ? f152 : classifyCode(stock.code).decimals);
-        const vr = toNum(r.f50); // 量比（×100）
-        return {
-          stockId: stock.id, code: stock.code, name,
-          latestPrice: price, changePercent, changeAmount: change,
-          preClose, open: numScale(r.f46, scale), high: numScale(r.f44, scale), low: numScale(r.f45, scale),
-          volume: toNum(r.f47), volumeRatio: Number.isFinite(vr) ? vr / 100 : NaN,
-          decimals,
-          ok: Number.isFinite(price), updatedAt: Date.now(),
-        };
-      } catch (e) {
-        lastErr = e;
-        // 网络/接口错误：换备用域名（同一主机下换 secid 也没用）
-        break;
-      }
-    }
-  }
-  throw lastErr || new Error('eastmoney failed');
-}
-
 // ---- 东财批量接口（ulist.np） ----
 // stock/get 是一只一个请求：自选十几只时每轮要发十几个请求，全压在 push2.eastmoney.com
 // 一个域名上容易触发限流。ulist.np 能用 secids 一次拿全部，实测 7 个标的（A股/ETF/港股/
@@ -240,10 +233,18 @@ async function fetchOneEastmoney(stock) {
 // 批量接口**没有** f59（精度）和 f50（量比）：
 //   - 精度用 classifyCode 兜底（A股 2 / 港美股 3 / 基金债 3 / 板块 2，与 f59 一致）
 //   - 量比只有开了「成交量异动」提醒的股票才单独再取一次单只接口
-const ULIST_FIELDS = 'f2,f3,f4,f5,f6,f12,f13,f14,f15,f16,f17,f18';
+// f8=换手率% f10=量比（实测与 stock/get 的 f50 口径一致，都是原始值不是 ×100）
+const ULIST_FIELDS = 'f2,f3,f4,f5,f6,f8,f10,f12,f13,f14,f15,f16,f17,f18';
 const ULIST_CHUNK = 60;   // 每个请求带的 secid 数（URL 长度约 800 字符，很宽裕）
+// 上次成功的域名。push2 在部分网络（公司代理/运营商）会整段超时，
+// 而 push2delay 正常；记住它能避免每轮刷新都先白等 6 秒。
+let ulistHost = '';
 
-async function fetchEastmoneyBatch(stocks) {
+// 一次批量请求（ulist.np）：自带备用域名、分块、美股候选 secid 自愈。
+// 逐只兜底与 K 线明细也复用它 —— stock/get 在部分网络（公司代理/运营商）会被整段 reset，
+// 而 ulist 同一域名下正常，所以所有「取一只票的详细数据」也统一走这里。
+async function fetchUlistRows(stocks, opts = {}) {
+  const timeoutMs = opts.timeoutMs || 6000;
   const now = Date.now();
   // 每个标的的候选 secid：美股市场号可能猜错，候选全放进同一个批量请求，
   // 接口只会返回有数据的那一行，天然完成「猜错→换候选」的自愈
@@ -255,26 +256,40 @@ async function fetchEastmoneyBatch(stocks) {
     }
   }
   const picked = new Map();       // stockId -> 行数据
-  for (let i = 0; i < order.length; i += ULIST_CHUNK) {
-    const chunk = order.slice(i, i + ULIST_CHUNK);
-    const url = `https://push2.eastmoney.com/api/qt/ulist.np/get?secids=${encodeURIComponent(chunk.join(','))}`
-      + `&fltt=2&invt=2&ut=${EASTMONEY_UT}&fields=${ULIST_FIELDS}`;
-    const res = await fetchWithTimeout(url, {
-      headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
-    }, 6000);
-    if (!res.ok) throw new Error(`eastmoney batch http ${res.status}`);
-    const data = await res.json();
-    for (const row of ((data && data.data && data.data.diff) || [])) {
-      const key = `${row.f13}.${row.f12}`;
-      const stock = wanted.get(key);
-      if (!stock) continue;
-      const price = toNum(row.f2);
-      if (!Number.isFinite(price)) continue;      // 这行没数据 → 交给下一个候选
-      if (picked.has(stock.id)) continue;          // 已经拿到能用的行了
-      picked.set(stock.id, row);
-      if (stock.market === 'US') usSecidCache.set(String(stock.code).toUpperCase(), key);
+  let lastErr = null;
+  let done = false;
+  const hosts = ulistHost ? [ulistHost, ...EASTMONEY_HOSTS.filter((h) => h !== ulistHost)] : EASTMONEY_HOSTS;
+  for (const host of hosts) {
+    try {
+      for (let i = 0; i < order.length; i += ULIST_CHUNK) {
+        const chunk = order.slice(i, i + ULIST_CHUNK);
+        const url = `https://${host}/api/qt/ulist.np/get?secids=${encodeURIComponent(chunk.join(','))}`
+          + `&fltt=2&invt=2&ut=${EASTMONEY_UT}&fields=${ULIST_FIELDS}`;
+        const res = await fetchWithTimeout(url, {
+          headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
+        }, timeoutMs);
+        if (!res.ok) throw new Error(`eastmoney batch http ${res.status}`);
+        const data = await res.json();
+        for (const row of ((data && data.data && data.data.diff) || [])) {
+          const key = `${row.f13}.${row.f12}`;
+          const stock = wanted.get(key);
+          if (!stock) continue;
+          const price = toNum(row.f2);
+          if (!Number.isFinite(price)) continue;      // 这行没数据 → 交给下一个候选
+          if (picked.has(stock.id)) continue;          // 已经拿到能用的行了
+          picked.set(stock.id, row);
+          if (stock.market === 'US') usSecidCache.set(String(stock.code).toUpperCase(), key);
+        }
+      }
+      done = true;
+      ulistHost = host; // 下次优先用它
+      break; // 这一路域名通了就不再打备用域名
+    } catch (e) {
+      lastErr = e;
+      picked.clear();
     }
   }
+  if (!done) throw lastErr || new Error('eastmoney batch failed');
   return stocks.map((s) => {
     const row = picked.get(s.id);
     if (!row) return { stockId: s.id, code: s.code, name: s.name, ok: false, updatedAt: now };
@@ -287,19 +302,37 @@ async function fetchEastmoneyBatch(stocks) {
       preClose: toNum(row.f18),
       open: toNum(row.f17), high: toNum(row.f15), low: toNum(row.f16),
       volume: toNum(row.f5),
-      volumeRatio: NaN,          // 批量接口没有量比，需要时单独再取
-      decimals: classifyCode(s.code).decimals,
+      amount: toNum(row.f6),
+      // 量比（f10）与换手率（f8）批量接口就有 —— 早期以为只有单只接口有，
+      // 于是给「成交量异动」提醒单独再打一次 stock/get；那条路径在某些网络下被整段 reset，
+      // 结果量比永远拿不到、提醒形同虚设。现在统一走批量，少一次请求也更抗封。
+      volumeRatio: Number.isFinite(toNum(row.f10)) ? toNum(row.f10) : NaN,
+      turnover: Number.isFinite(toNum(row.f8)) ? toNum(row.f8) : NaN,
+      // 期货/现货的精度不固定（螺纹钢整数、沪金 1 位、XAU 2 位），用 null 告诉界面「别补零，按原样显示」
+      decimals: ['futures', 'spot'].includes(s.securityType) || ['FUT', 'SPOT'].includes(s.market)
+        ? null
+        : classifyCode(s.code).decimals,
       ok: Number.isFinite(price), updatedAt: now,
     };
   });
 }
 
-// 批量接口挂了时的退路：逐只请求（自带备用域名）
+// 批量接口挂了时的退路：逐只用 ulist 单只请求（同一端点 + 备用域名）。
+// 早期这里打的是 stock/get，那条路径在部分网络下直接 reset，逐只兜底等于没有。
+// 批量入口（保持旧名字，主进程与单测都按这个名字用）
+async function fetchEastmoneyBatch(stocks) {
+  return fetchUlistRows(stocks);
+}
+
 async function fetchEastmoneyOneByOne(stocks) {
   const errs = [];
   const rows = await Promise.all(stocks.map(async (s) => {
     try {
-      return await fetchOneEastmoney(s);
+      const one = await fetchUlistRows([s], { timeoutMs: 4000 });
+      const hit = one.find((r) => r.stockId === s.id);
+      if (hit && hit.ok) return hit;
+      errs.push(`${s.code}=empty`);
+      return { stockId: s.id, code: s.code, name: s.name, ok: false, updatedAt: Date.now() };
     } catch (e) {
       errs.push(`${s.code}=${firstLine(e.message)}`);
       return { stockId: s.id, code: s.code, name: s.name, ok: false, updatedAt: Date.now() };
@@ -310,29 +343,16 @@ async function fetchEastmoneyOneByOne(stocks) {
   return rows;
 }
 
-// opts.volumeRatioIds: 需要量比的股票 id 集合（只有开了「成交量异动」提醒的才有）
-async function fetchEastmoney(stocks, opts = {}) {
+// 量比 / 换手率都已在批量接口里（f10 / f8），不再需要「再打一次单只接口」：
+// 早期那套补刀会让「成交量异动」提醒依赖 stock/get —— 这个接口在部分网络下被整段 reset，
+// 结果提示价格正常、量比永远 NaN，提醒静默失效。
+async function fetchEastmoney(stocks) {
   if (!stocks.length) return [];
-  let rows;
   try {
-    rows = await fetchEastmoneyBatch(stocks);
+    return await fetchEastmoneyBatch(stocks);
   } catch (e) {
-    rows = await fetchEastmoneyOneByOne(stocks);
+    return await fetchEastmoneyOneByOne(stocks);
   }
-  // 量比：批量接口拿不到，单独再取一次单只接口（通常 0~1 只）
-  const need = stocks.filter((s) => opts.volumeRatioIds && opts.volumeRatioIds.has(s.id));
-  if (need.length) {
-    const extra = await Promise.all(need.map((s) => fetchOneEastmoney(s).catch(() => null)));
-    for (const e of extra) {
-      if (!e) continue;
-      const r = rows.find((x) => x.stockId === e.stockId);
-      if (!r) continue;
-      if (Number.isFinite(e.volumeRatio)) r.volumeRatio = e.volumeRatio;
-      if (Number.isInteger(e.decimals)) r.decimals = e.decimals;
-      if (e.name) r.name = e.name;
-    }
-  }
-  return rows;
 }
 
 // ---- K 线 / 分时（东财历史行情，与实时行情同一套 secid 规则） ----
@@ -415,36 +435,29 @@ async function fetchTrends(stock) {
 
 // 单只实时明细：今开/昨收/今高/今低/成交量/成交额/换手率（K线窗口顶部信息条用）
 // f44 高 / f45 低 / f46 开 / f47 成交量(手) / f48 成交额(元) / f60 昨收 / f168 换手率(×100)
+// 明细（今开 / 昨收 / 今高 / 今低 / 量 / 额 / 换手率）也走批量接口：
+// 需要的字段 ulist 全都有，而且它和行情主通道同一条路 —— stock/get 在某些网络会被整段
+// reset（实测：同一域名下 ulist/kline/trends 都 200，只有 stock/get 直接断连），
+// 那时候 K 线窗口顶部就一直显示「明细加载失败」。
 async function fetchStockDetail(stock) {
-  return withSecidFallback(stock, async (secid) => {
-    const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=f43,f44,f45,f46,f47,f48,f58,f59,f60,f152,f168,f169,f170`
-      + `&ut=${EASTMONEY_UT}&fltt=1&invt=2&_=${Date.now()}`;
-    const res = await fetchWithTimeout(url, {
-      headers: { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
-    }, 6000);
-    if (!res.ok) throw new Error(`detail http ${res.status}`);
-    const data = await res.json();
-    const r = data && data.data;
-    if (!r || r.f43 == null) throw emptyDataError('detail empty data');
-    const scale = scaleFor(stock, r.f59, r.f152);
-    const dec = decimalsOf(r.f59);
-    const dec152 = decimalsOf(r.f152);
-    return {
-      code: stock.code,
-      name: typeof r.f58 === 'string' && r.f58 ? r.f58 : (stock.name || stock.code),
-      latestPrice: numScale(r.f43, scale),
-      preClose: numScale(r.f60, scale),
-      open: numScale(r.f46, scale),
-      high: numScale(r.f44, scale),
-      low: numScale(r.f45, scale),
-      changeAmount: numScale(r.f169, scale),
-      changePercent: pct100(r.f170),
-      volume: toNum(r.f47), // 手
-      amount: toNum(r.f48), // 元
-      turnover: Number.isFinite(toNum(r.f168)) ? toNum(r.f168) / 100 : NaN, // 换手率 %
-      decimals: dec !== undefined ? dec : (dec152 !== undefined ? dec152 : classifyCode(stock.code).decimals),
-    };
-  });
+  const rows = await fetchUlistRows([{ ...stock, id: '__detail__' }], { timeoutMs: 6000 });
+  const r = rows && rows[0];
+  if (!r || !r.ok) throw emptyDataError('detail empty data');
+  return {
+    code: stock.code,
+    name: r.name,
+    latestPrice: r.latestPrice,
+    preClose: r.preClose,
+    open: r.open,
+    high: r.high,
+    low: r.low,
+    changeAmount: r.changeAmount,
+    changePercent: r.changePercent,
+    volume: r.volume, // 手（A股）/ 股（港美股）
+    amount: r.amount, // 元
+    turnover: r.turnover, // %
+    decimals: r.decimals,
+  };
 }
 
 // 新浪行情行解析
@@ -498,7 +511,7 @@ async function fetchSina(stocks) {
   if (!stocks.length) return [];
   // 新浪没有东方财富板块（BKxxxx），板块只能由东财提供，这里先过滤掉，
   // 否则会拼出 shbk0475 这种不存在的 symbol 白白发一次请求
-  const supported = stocks.filter((s) => s.market !== 'BOARD');
+  const supported = stocks.filter((s) => !['BOARD', 'KR', 'GLOBAL', 'FUT', 'SPOT'].includes(s.market));
   if (!supported.length) {
     return stocks.map((s) => ({ stockId: s.id, code: s.code, name: s.name, ok: false, updatedAt: Date.now() }));
   }
@@ -564,6 +577,18 @@ function mergeQuoteRows(stocks, outGroups, names = PROVIDER_NAMES) {
   return { rows, source: used.size ? [...used].join('+') : 'none' };
 }
 
+// 渐进式合并的保护：两路并行、谁先回就先画；但先回的那一路未必覆盖全部标的
+// （新浪没有板块/韩股/期货/现货），若直接把没拿到的行写成 ok:false，界面就会「有值 → -- → 有值」地闪。
+// 这里用上一轮的值兜住，标记 stale，等真正拿到新值再替换。
+function carryForward(rows, prevRows) {
+  const prev = new Map((prevRows || []).map((q) => [q.stockId, q]));
+  return (rows || []).map((r) => {
+    if (r && r.ok) return r;
+    const old = prev.get(r && r.stockId);
+    return old && old.ok ? { ...old, stale: true } : r;
+  });
+}
+
 // ---- 搜索 ----
 // smartbox 回的是字面量 \uXXXX 转义串（6 个 ASCII 字符），必须先解码，否则界面显示 \u6d66…
 function unescapeUnicode(s) {
@@ -584,6 +609,16 @@ function classifyCode(code) {
   if (/^bk\d{4}$/i.test(c)) return { exchange: 'BOARD', securityType: 'board', decimals: 2 };
   // 港股：5 位数字（00700 腾讯控股），报价 3 位小数
   if (/^\d{5}$/.test(c)) return { exchange: 'HKEX', securityType: 'stock', decimals: 3 };
+  // 期货：东财 secid 形如 113.rb2612（上期所）/ 115.MA701（郑商所）/ 220.IM2612（中金所）/ 101.GC00Y（COMEX）。
+  // 精度不固定（螺纹钢 0 位、沪金 1 位），报价按接口给的自然位数显示。
+  const bySid = marketOfSecid(c);
+  if (bySid) {
+    return bySid.market === 'SPOT'
+      ? { exchange: bySid.exchange, securityType: 'spot', decimals: null }
+      : { exchange: bySid.exchange, securityType: 'futures', decimals: null };
+  }
+  // 韩国指数（KS11 = 韩国KOSPI / KOSDAQ …）：东财 secid 是 100.KS11，报价 2 位小数
+  if (/^(KS11|KOSPI|KOSPI200|KS200|KOSDAQ)$/i.test(c)) return { exchange: 'KRX', securityType: 'index', decimals: 2 };
   // 美股：字母代码（AAPL / NVDA），报价 3 位小数
   if (/^[A-Z]{1,6}$/.test(c)) return { exchange: 'OTHER_US', securityType: 'stock', decimals: 3 };
   if (!/^\d{6}$/.test(c)) return { exchange: 'SH', securityType: 'stock', decimals: 2 };
@@ -665,10 +700,8 @@ async function searchTencent(keyword, count = 10) {
 }
 
 // 备通道：东财搜索（type=14，同样支持代码/名称/拼音缩写）
-async function searchEastmoney(keyword, count = 10) {
-  const kw = String(keyword || '').trim();
-  if (!kw) return [];
-  const n = Math.min(Math.max(count || 10, 1), 20);
+// 一次 suggest 请求，返回原始条目（网络/HTTP 错误直接抛，交给上层决定怎么报）
+async function suggestEastmoney(kw, n) {
   const url = `https://searchapi.eastmoney.com/api/suggest/get?input=${encodeURIComponent(kw)}&type=14&token=${EASTMONEY_UT}&count=${n}`;
   let res;
   try {
@@ -680,21 +713,44 @@ async function searchEastmoney(keyword, count = 10) {
   }
   if (!res.ok) throw new Error(`东财搜索返回 ${res.status}`);
   const data = await res.json();
-  const list = (data && data.QuotationCodeTable && data.QuotationCodeTable.Data) || [];
-  return list
-    .filter((d) => d && d.QuoteID && d.Code)
-    .slice(0, n)
-    .map((d) => {
-      const { market, exchange } = marketFromSuggest(d);
-      const securityType = typeFromSuggest(d);
-      // 美股：东财的 QuoteID 自带市场号（105/106/107），顺手转成交易所后缀，
-      // 这样即使 sourceIds 丢了也能反推出正确的 secid
-      const usSuffix = market === 'US'
-        ? (US_HEAD_SUFFIX[Number(String(d.QuoteID).split('.')[0])] || US_DEFAULT_SUFFIX)
-        : '';
-      const label = d.Name ? `${d.Name} ${d.Code}` : String(d.Code);
-      return { code: d.Code, name: d.Name || d.Code, market, exchange, securityType, usSuffix, label, sourceIds: { eastmoney: d.QuoteID } };
-    });
+  return (data && data.QuotationCodeTable && data.QuotationCodeTable.Data) || [];
+}
+
+async function searchEastmoney(keyword, count = 10) {
+  const kw = String(keyword || '').trim();
+  if (!kw) return [];
+  const n = Math.min(Math.max(count || 10, 1), 20);
+  // 「焦炭」只会返回合约和期权，主连（114.jm）必须搜「焦炭主连」才出现，
+  // 所以顺手补一次「xx主连」并把结果排在前面：大多数人盯的是主连，不是某个月份。
+  const withMain = kw.includes('主连')
+    ? Promise.resolve([])
+    : suggestEastmoney(`${kw}主连`, 5).catch(() => []);
+  const [base, mainList] = await Promise.all([suggestEastmoney(kw, n), withMain]);
+  const seen = new Set();
+  const list = [];
+  for (const d of [...mainList, ...base]) {
+    if (!d || !d.QuoteID || !d.Code) continue;
+    // 期权（140./141.，Classify=HKDerivative）不支持：字段和期货不是一套，先把它们挡掉，
+    // 否则会被当成美股加进自选（早期就踩过这个坑）
+    if (/option|derivative/i.test(String(d.Classify || ''))) continue;
+    if (seen.has(d.QuoteID)) continue;
+    seen.add(d.QuoteID);
+    list.push(d);
+  }
+  return list.slice(0, n).map(suggestToResult);
+}
+
+// 东财 suggest 的一条 → 搜索结果
+function suggestToResult(d) {
+  const { market, exchange } = marketFromSuggest(d);
+  const securityType = typeFromSuggest(d);
+  // 美股：东财的 QuoteID 自带市场号（105/106/107），顺手转成交易所后缀，
+  // 这样即使 sourceIds 丢了也能反推出正确的 secid
+  const usSuffix = market === 'US'
+    ? (US_HEAD_SUFFIX[Number(String(d.QuoteID).split('.')[0])] || US_DEFAULT_SUFFIX)
+    : '';
+  const label = d.Name ? `${d.Name} ${d.Code}` : String(d.Code);
+  return { code: d.Code, name: d.Name || d.Code, market, exchange, securityType, usSuffix, label, sourceIds: { eastmoney: d.QuoteID } };
 }
 
 // 东财 suggest 的品种归类：Classify / SecurityType / SecurityTypeName 任一能看出来即可
@@ -705,6 +761,10 @@ function typeFromSuggest(item) {
   const all = `${c} ${sn} ${st}`;
   // 板块：Classify=BK / SecurityTypeName=板块
   if (c === 'bk' || sn.includes('板块')) return 'board';
+  // 期货：Classify=Futures（国内）/ UniversalFutures（外盘）
+  if (c.includes('futures') || sn.includes('期货')) return 'futures';
+  // 现货：SecurityTypeName=现货（上金所 / 金银美元 / 港伦敦金银）
+  if (sn.includes('现货') || /forpm|hkpm|sge/.test(c)) return 'spot';
   if (all.includes('index') || all.includes('指数')) return 'index';
   if (all.includes('fund') || all.includes('etf') || all.includes('lof') || all.includes('基金')) return 'fund';
   if (all.includes('bond') || all.includes('债')) return 'bond';
@@ -882,15 +942,17 @@ async function selfTest() {
       },
     ),
     () => probe(
-      '东财行情(stock/get)', `https://push2.eastmoney.com/api/qt/stock/get?secid=1.600000&fields=${EASTMONEY_FIELDS}&ut=${EASTMONEY_UT}&fltt=1&invt=2&_=${Date.now()}`,
+      // K 线窗口顶部明细走的就是这条（ulist 单只），探针要和真实代码同路
+      '东财明细(ulist 单只)', `https://push2.eastmoney.com/api/qt/ulist.np/get?secids=1.600000&fltt=2&invt=2&ut=${EASTMONEY_UT}&fields=${ULIST_FIELDS}`,
       { Referer: 'https://quote.eastmoney.com/', 'User-Agent': UA },
       (buf) => {
         let data;
         try { data = JSON.parse(buf.toString('utf8')); } catch { return { ok: false, detail: '通但 JSON 解析失败' }; }
-        const r = data && data.data;
-        return (r && r.f43 != null)
-          ? { ok: true, detail: `通，现价=${r.f43}（原始值，需除精度）` }
-          : { ok: false, detail: '通但无 f43 字段' };
+        const rows = (data && data.data && data.data.diff) || [];
+        const r = rows[0];
+        return (r && r.f2 != null)
+          ? { ok: true, detail: `通，现价=${r.f2}，量比=${r.f10}` }
+          : { ok: false, detail: '通但 0 条结果' };
       },
     ),
     () => probe(
@@ -958,10 +1020,25 @@ function directCodeCandidate(keyword) {
   if (/^\d{5}$/.test(code)) {
     return { code, name: code, market: 'HK', exchange: 'HKEX', securityType: 'stock', label: `${code}（港股，直接添加）`, sourceIds: {} };
   }
+  // XAU / XAG 这类是金银现货符号，不能当美股代码去加（加了也取不到数据）
+  if (SPOT_SYMBOLS.test(code)) return null;
   // 美股：字母代码。按纳斯达克算（多数美股在纳斯达克），精确值交给东财 suggest 校正。
   // 只认全大写：小写串多半是拼音缩写（gzmt=贵州茅台），不能当美股代码
   if (/^[A-Z]{1,6}$/.test(code)) {
     return { code, name: code, market: 'US', exchange: 'OTHER_US', securityType: 'stock', usSuffix: 'OQ', label: `${code}（美股，直接添加）`, sourceIds: {} };
+  }
+  // 期货：直接输入完整 secid（113.rb2612 / 101.GC00Y），不依赖搜索接口。
+  // 列表里显示合约号（rb2612）而不是整串 secid；名字等行情回来后自动回填成「螺纹钢2612」
+  if (/^\d{2,3}\.[A-Za-z0-9]+$/.test(code)) {
+    const [pre, contract] = code.split('.');
+    const hit = marketOfSecid(code) || { market: 'FUT', exchange: 'FUT' };
+    const isSpot = hit.market === 'SPOT';
+    return {
+      code: contract, name: contract, market: hit.market, exchange: hit.exchange,
+      securityType: isSpot ? 'spot' : 'futures',
+      label: `${contract}（${isSpot ? '现货' : '期货'}，直接添加）`,
+      sourceIds: { eastmoney: `${pre}.${contract}` },
+    };
   }
   if (!/^\d{6}$/.test(code)) return null;
   const { exchange, securityType } = classifyCode(code);
@@ -969,6 +1046,33 @@ function directCodeCandidate(keyword) {
 }
 
 // 搜索总入口：腾讯 -> 东财 -> 新浪 -> 雪球 -> 纯代码直通，五层兜底
+// 腾讯 smartbox / 新浪 suggest 里没有期货，搜「原油」只会返回几只原油 ETF，
+// 用户会以为不支持期货。这里补一次东财「xx主连」，把期货主连排在最前面。
+function pickExotic(list) {
+  return (list || [])
+    .filter((d) => d && d.QuoteID
+      && /futures|forpm|hkpm|sge/i.test(String(d.Classify || ''))
+      && !/option|derivative/i.test(String(d.Classify || '')))
+    .map(suggestToResult);
+}
+
+async function prependExotic(kw, rows, count) {
+  if (kw.includes('主连')) return rows;
+  if (rows.some((r) => r.market === 'FUT' || r.market === 'SPOT')) return rows;
+  try {
+    // 先按「xx主连」找（焦炭/原油这类商品必须有这个后缀才出主连），
+    // 找不到再按原关键词找一次（XAU/XAG 这类现货没有主连）
+    let exotic = pickExotic(await suggestEastmoney(`${kw}主连`, 4).catch(() => []));
+    if (!exotic.length) exotic = pickExotic(await suggestEastmoney(kw, 5).catch(() => []));
+    if (!exotic.length) return rows;
+    const seen = new Set(rows.map((r) => (r.sourceIds && r.sourceIds.eastmoney) || r.code));
+    const add = exotic.filter((f) => !seen.has(f.sourceIds.eastmoney) && !seen.has(f.code)).slice(0, 3);
+    return add.length ? [...add, ...rows].slice(0, count) : rows;
+  } catch {
+    return rows; // 补不来就算了，别把主通道的结果也拖坏
+  }
+}
+
 async function searchStocks(keyword, count = 10) {
   const kw = String(keyword || '').trim();
   if (!kw) return [];
@@ -983,7 +1087,7 @@ async function searchStocks(keyword, count = 10) {
   for (const [name, fn] of channels) {
     try {
       const rows = await fn(kw, count);
-      if (rows.length) return rows;
+      if (rows.length) return await prependExotic(kw, rows, count);
       errors.push(`${name}0条`);
     } catch (e) {
       errors.push(`${name}失败(${e.message})`);
@@ -999,7 +1103,7 @@ module.exports = {
   numScale, pct100, marketFromSuggest, unescapeUnicode, decodeAuto,
   classifyCode, typeFromSuggest,
   parseSinaLine, parseSmartbox, parseSinaSuggest, parseXueqiuSuggest, directCodeCandidate,
-  fetchEastmoney, fetchSina, fetchOneEastmoney, mergeQuoteRows,
+  fetchEastmoney, fetchSina, fetchUlistRows, fetchEastmoneyBatch, mergeQuoteRows, carryForward,
   KLINE_PERIODS, fetchKline, fetchTrends, fetchStockDetail,
   searchEastmoney, searchTencent, searchSina, searchXueqiu, searchStocks,
   selfTest, connectivityTest,

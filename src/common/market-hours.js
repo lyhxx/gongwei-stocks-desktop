@@ -87,7 +87,53 @@ const HK_T = {
 const US_DST_START_MIN = 15 * 60;   // 北京时间 15:00 (= 美东 02:00 EST)
 const US_DST_END_MIN = 14 * 60;     // 北京时间 14:00 (= 美东 02:00 EDT)
 
+// ---------- 韩股时段 ----------
+// 韩国交易所 09:00–15:30（KST, UTC+9）= 北京 08:00–14:30，**没有午休**。
+// 这也是「A 股午休时自选里的韩国 KOSPI 要不要刷新」的答案：要。
+// 韩国节假日没有建表（宁可多请求，不能漏数据），周末照常判断。
+const KR_T = {
+  AUCTION_START: 8 * 60,        // 08:00 北京 = 09:00 KST 开盘
+  MORNING_START: 8 * 60,
+  MORNING_END: 14 * 60 + 30,    // 14:30 北京 = 15:30 KST 收盘（连续交易，无午休）
+  AFTERNOON_START: 14 * 60 + 30,
+  CLOSE: 14 * 60 + 30,
+  SNAPSHOT_END: 15 * 60,        // 收盘后 30 分钟内补抓一次最终价
+};
+
 const WEEKEND = new Set(['Sat', 'Sun']);
+
+// 韩股时段状态：比 A 股简单（无午休、无节假日表）
+function krSessionPhase(date = new Date()) {
+  const p = beijingParts(date);
+  const day = p.dateStr;
+  const base = { day, trading: false, snapshotDue: false, phase: 'closed', nextChangeAt: 0, market: 'KR' };
+  if (isWeekend(p)) {
+    base.phase = 'weekend';
+    base.nextChangeAt = nextTradingDayOpenMs(date, 'CN'); // 周末后下一个工作日（KR 无独立节假日表）
+    return base;
+  }
+  const m = p.minutes;
+  if (m < KR_T.AUCTION_START) {
+    base.phase = 'before-open';
+    base.nextChangeAt = todayAtMs(p, KR_T.AUCTION_START);
+    return base;
+  }
+  if (m < KR_T.CLOSE) {
+    base.trading = true;
+    base.phase = 'morning'; // 韩股全天连续交易，界面上就显示「交易中」
+    base.nextChangeAt = todayAtMs(p, KR_T.CLOSE);
+    return base;
+  }
+  if (m < KR_T.SNAPSHOT_END) {
+    base.phase = 'after-close';
+    base.snapshotDue = true;
+    base.nextChangeAt = todayAtMs(p, KR_T.SNAPSHOT_END);
+    return base;
+  }
+  base.phase = 'closed';
+  base.nextChangeAt = nextTradingDayOpenMs(date, 'CN');
+  return base;
+}
 
 // 取北京时间的年月日时分秒与星期
 function beijingParts(date) {
@@ -202,8 +248,8 @@ function sessionPhase(date = new Date(), market = 'CN') {
 
 // 给界面用的人话说明
 function describePhase(phase, market = 'CN') {
-  const weekend = market === 'US' ? '美股周末休市' : (market === 'HK' ? '港股周末休市' : '周末休市');
-  const holiday = market === 'US' ? '美股节假日休市' : (market === 'HK' ? '港股节假日休市' : '节假日休市');
+  const weekend = market === 'US' ? '美股周末休市' : (market === 'HK' ? '港股周末休市' : (market === 'KR' ? '韩股周末休市' : '周末休市'));
+  const holiday = market === 'US' ? '美股节假日休市' : (market === 'HK' ? '港股节假日休市' : (market === 'KR' ? '韩股节假日休市' : '节假日休市'));
   return {
     auction: market === 'HK' ? '开市前时段' : '集合竞价',
     morning: '交易中',
@@ -216,6 +262,9 @@ function describePhase(phase, market = 'CN') {
     'before-open': '未开盘',
     'us-trading': '美股交易中',
     'us-after-close': '美股已收盘',
+    futures: '期货交易中',
+    spot: '现货交易中',
+    always: '全天刷新',
   }[phase] || '';
 }
 
@@ -396,6 +445,21 @@ function usSessionPhase(date = new Date()) {
   return base;
 }
 
+// 自选里都有哪些市场 → 需要开哪几条轨（纯函数，便于单测）
+// 注意：GLOBAL 是「非韩国的全球指数」（道指 / 日经等），它既会在亚洲时段动，
+// 也会在美股时段动，所以两条轨都要开；韩国 KOSPI 只开韩股轨，不会连累夜里发请求。
+function tracksNeeded(stocks = []) {
+  const has = (m) => (stocks || []).some((s) => s && s.market === m);
+  const global = has('GLOBAL');
+  return {
+    hasHK: has('HK'),
+    hasUS: has('US') || global,
+    hasKR: has('KR') || global,
+    hasFUT: has('FUT'),
+    hasSPOT: has('SPOT'),
+  };
+}
+
 // 这次 tick 该干什么（抽成纯函数，主进程只负责执行，逻辑本身可单测）
 // 返回 { action: 'fetch' | 'snapshot' | 'idle', reason, delay, info? }
 //   fetch    : 正常请求行情
@@ -408,6 +472,8 @@ function usSessionPhase(date = new Date()) {
 //   usCloseSnapshotDay   美股收盘快照已抓过的交易日
 //   hasHK                自选里有没有港股（没有就不必开港股这条轨）
 //   hasUS                自选里有没有美股（没有就不必开美股这条轨）
+//   hasKR                自选里有没有韩股 / 全球指数（100.* 的标的，如韩国 KOSPI）
+//   krCloseSnapshotDay   韩股收盘快照已抓过的交易日
 function planTick(cfg, now, state = {}) {
   const refreshMs = Math.max(2, Number((cfg && cfg.refreshIntervalSeconds) || 3) || 3) * 1000;
 
@@ -415,19 +481,34 @@ function planTick(cfg, now, state = {}) {
     return { action: 'fetch', reason: 'always', delay: refreshMs };
   }
 
+  // 期货没有统一的「收盘」：国内日盘 09:00–15:00 + 夜盘 21:00–次日 02:30，
+  // 外盘（COMEX/NYMEX）近乎 24 小时。逐品种建表意义不大，只要自选里有期货就保持刷新。
+  if (state.hasFUT || state.hasSPOT) {
+    return {
+      action: 'fetch',
+      reason: state.hasFUT ? 'futures-continuous' : 'spot-continuous',
+      delay: refreshMs,
+      info: { phase: state.hasFUT ? 'futures' : 'spot', trading: true, day: '', nextChangeAt: 0, market: 'CN' },
+    };
+  }
+
   const cn = sessionPhase(now, 'CN');
   const hk = state.hasHK ? sessionPhase(now, 'HK') : null;
   const us = state.hasUS ? usSessionPhase(now) : null;
+  const kr = state.hasKR ? krSessionPhase(now) : null;
 
-  // 任一市场在交易就请求：三路并行本来就一次带全部标的（A股+港股+美股+板块），不拆成多次
-  if (cn.trading || (hk && hk.trading) || (us && us.trading)) {
+  // 任一市场在交易就请求：一次批量本来就带全部标的（A股+港股+美股+板块+全球指数），不拆成多次
+  if (cn.trading || (hk && hk.trading) || (us && us.trading) || (kr && kr.trading)) {
     return {
       action: 'fetch',
-      reason: cn.trading ? cn.phase : (hk && hk.trading ? 'hk-trading' : 'us-trading'),
+      reason: cn.trading ? cn.phase
+        : (hk && hk.trading ? 'hk-trading'
+          : (us && us.trading ? 'us-trading' : 'kr-trading')),
       delay: refreshMs,
       info: cn,
       hkInfo: hk,
       usInfo: us,
+      krInfo: kr,
     };
   }
 
@@ -439,7 +520,10 @@ function planTick(cfg, now, state = {}) {
     return { action: 'snapshot', reason: 'after-close', market: 'HK', delay: 5000, info: cn, hkInfo: hk, usInfo: us };
   }
   if (us && us.snapshotDue && state.usCloseSnapshotDay !== us.day) {
-    return { action: 'snapshot', reason: 'after-close', market: 'US', delay: 5000, info: cn, hkInfo: hk, usInfo: us };
+    return { action: 'snapshot', reason: 'after-close', market: 'US', delay: 5000, info: cn, hkInfo: hk, usInfo: us, krInfo: kr };
+  }
+  if (kr && kr.snapshotDue && state.krCloseSnapshotDay !== kr.day) {
+    return { action: 'snapshot', reason: 'after-close', market: 'KR', delay: 5000, info: cn, hkInfo: hk, usInfo: us, krInfo: kr };
   }
 
   // 睡觉：取各市场「下一个状态变化」里最早的那个
@@ -447,15 +531,17 @@ function planTick(cfg, now, state = {}) {
   const nexts = [cn.nextChangeAt];
   if (hk) nexts.push(hk.nextChangeAt);
   if (us) nexts.push(us.nextChangeAt);
+  if (kr) nexts.push(kr.nextChangeAt);
   const next = Math.min(...nexts.filter((x) => Number.isFinite(x) && x > nowMs));
   const wait = Math.max(200, Math.min(next - nowMs, 60000));
-  return { action: 'idle', reason: cn.phase, delay: wait, info: cn, hkInfo: hk, usInfo: us };
+  return { action: 'idle', reason: cn.phase, delay: wait, info: cn, hkInfo: hk, usInfo: us, krInfo: kr };
 }
 
 module.exports = {
-  CN_HOLIDAYS, HK_HOLIDAYS, T, HK_T,
+  CN_HOLIDAYS, HK_HOLIDAYS, T, HK_T, KR_T, krSessionPhase,
   beijingParts, beijingTimeToUtcMs, isWeekend, isHoliday, isTradingDay,
   nextTradingDayOpenMs, sessionPhase, describePhase, planTick,
+  tracksNeeded,
   usSessionPhase, isUsDst, isUsTradingDay, usHolidaySet, nthWeekday, lastWeekday,
   easterSunday, observedDate, shiftDateStr,
 };

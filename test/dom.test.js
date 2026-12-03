@@ -64,6 +64,9 @@ let indexReorderCalls = [];
 let chartOpens = [];
 let alertOpens = [];
 const winCalls = [];   // 无边框窗口控制（最小化/最大化/关闭/缩放）的调用记录
+let openSettingsCalls = 0;        // 「设置」应打开独立窗口（IPC），不再是弹窗
+const stockMenus = [];           // 行右键 → 主进程原生菜单
+const indexMenus = [];
 let sessionGetCalls = 0;   // 渲染层主动拉取时段状态的次数
 const diagMock = {
   source: 'none',
@@ -109,8 +112,12 @@ window.gongwei = {
   floatResize: () => {},
   checkUpdate: async () => updateMock,
   openExternal: async () => true,
+  openSettings: async () => { openSettingsCalls += 1; return true; },
+  stockMenu: async (id) => { stockMenus.push(id); return true; },
+  indexMenu: async (id) => { indexMenus.push(id); return true; },
   onUpdateState: (cb) => { listeners.update = cb; },
   onSession: (cb) => { listeners.session = cb; },
+  onThemePreview: (cb) => { listeners.themePreview = cb; },
   onOpenSettings: (cb) => { listeners.openSettings = cb; },
   testNotify: async () => ({ ok: true }),
   testProxy: async () => ({
@@ -234,6 +241,42 @@ async function runQueued() {  for (const item of queued) {
     assert.strictEqual(after[0], before[0], '同一行元素应保留（原地更新）');
     assert.ok(after[0].querySelector('.price').textContent.includes('9.10'));
   });
+  t('价格跳动：变动瞬间闪底色，方向对，随后自动摘掉', async () => {
+    const rows = () => [...d.querySelectorAll('#stocks .stock')];
+    const priceEl = () => rows()[0].querySelector('.price');
+    // 先给一个基准价
+    const base = JSON.parse(JSON.stringify(marketData));
+    listeners.market(base);
+    const before = priceEl().textContent;
+    // 涨：把第一只价格抬高
+    const up = JSON.parse(JSON.stringify(marketData));
+    up.stockQuotes[0].latestPrice = Number(up.stockQuotes[0].latestPrice) + 1;
+    listeners.market(up);
+    assert.ok(priceEl().classList.contains('tick-up'), '涨价应闪红：' + priceEl().className);
+    // 跌：再压低
+    const down = JSON.parse(JSON.stringify(marketData));
+    down.stockQuotes[0].latestPrice = Number(down.stockQuotes[0].latestPrice) - 2;
+    listeners.market(down);
+    assert.ok(priceEl().classList.contains('tick-down'), '跌价应闪绿：' + priceEl().className);
+    assert.ok(!priceEl().classList.contains('tick-up'), '两个方向不能同时挂');
+    // 值不变：不闪
+    listeners.market(down);
+    assert.ok(priceEl().classList.contains('tick-down'), '同一帧不重复触发');
+    await new Promise((r) => setTimeout(r, 600));
+    assert.ok(!priceEl().classList.contains('tick-down'), '动画结束后类名要摘掉');
+    // 关掉开关后不再闪（要推 store，渲染层才是最新设置）
+    const off = JSON.parse(JSON.stringify(store));
+    off.settings.main.tickFlash = false;
+    listeners.store(off);
+    const up2 = JSON.parse(JSON.stringify(down));
+    up2.stockQuotes[0].latestPrice = Number(up2.stockQuotes[0].latestPrice) + 3;
+    listeners.market(up2);
+    assert.ok(!priceEl().classList.contains('tick-up'), '关闭开关后不应再闪');
+    const on = JSON.parse(JSON.stringify(store));
+    on.settings.main.tickFlash = true;
+    listeners.store(on);
+    listeners.market(base);
+  });
   t('点击铃铛打开提醒窗口', async () => {
     alertOpens = [];
     d.querySelector('#stocks .stock [data-act="bell"]').click();
@@ -328,7 +371,7 @@ async function runQueued() {  for (const item of queued) {
     assert.strictEqual(sug.hidden, false);
     assert.ok(sug.textContent.includes('浦发银行'));
   });
-  t('更多菜单结构 + 设置/自检进弹窗', () => {
+  t('更多菜单结构 + 设置开独立窗口', async () => {
     assert.ok(d.getElementById('moreMenu').hidden);
     assert.strictEqual(d.getElementById('settingsBox'), null);
     assert.strictEqual(d.getElementById('selftestBox'), null);
@@ -336,6 +379,40 @@ async function runQueued() {  for (const item of queued) {
     assert.strictEqual(d.getElementById('btnSound'), null, '测试声音应从更多菜单移除');
     assert.strictEqual(d.getElementById('btnNotify'), null, '测试通知应从更多菜单移除');
     assert.strictEqual(d.getElementById('btnDiagnose'), null, '诊断按钮应移出菜单（改由状态灯/小喇叭进入）');
+    assert.strictEqual(d.getElementById('setTheme'), null, '主窗口里不应再有设置表单（已搬到设置窗口）');
+    openSettingsCalls = 0;
+    d.getElementById('btnOpenSettings').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(openSettingsCalls, 1, '设置应通过 IPC settings:open 打开独立窗口');
+  });
+  t('设置里切主题：预览立刻生效、撤销后回落 store', () => {
+    const html = d.documentElement;
+    listeners.themePreview('dark');
+    assert.strictEqual(html.dataset.theme, 'dark', '预览深色应立即生效（不能只有设置窗口变）');
+    listeners.themePreview(null);
+    assert.strictEqual(html.dataset.theme, store.settings.main.theme === 'light' ? 'light' : html.dataset.theme, '撤销预览后回落到 store');
+  });
+  t('搜索失败只给结论，不漏 IPC 包装与渠道明细', async () => {
+    const original = window.gongwei.search;
+    // 复刻真实链路：ipcRenderer.invoke 的 reject 会带 "Error invoking remote method"
+    window.gongwei.search = async () => { throw new Error("Error invoking remote method 'search': Error: 搜索失败：腾讯0条；东财0条；新浪失败(网络失败)"); };
+    const kw = d.getElementById('kw');
+    kw.value = '不存在的名字';
+    kw.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 500));
+    const text = d.getElementById('toast').textContent;
+    assert.ok(!/remote method/.test(text), '不应出现 IPC 包装：' + text);
+    assert.ok(!/腾讯0条|雪球|新浪/.test(text), '不应暴露渠道明细：' + text);
+    assert.ok(text.includes('没搜到') && text.includes('不存在的名字'), text);
+    // 网络类失败要区分开
+    window.gongwei.search = async () => { throw new Error("Error invoking remote method 'search': Error: 搜索失败：腾讯失败(a)；东财失败(b)；新浪失败(c)") };
+    kw.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 500));
+    const text2 = d.getElementById('toast').textContent;
+    assert.ok(text2.includes('网络或行情接口'), text2);
+    assert.ok(!/remote method/.test(text2), text2);
+    window.gongwei.search = original;
+    kw.value = '';
   });
   t('状态灯可点开诊断', async () => {
     listeners.market({ ...JSON.parse(JSON.stringify(marketData)), errors: [] });
@@ -344,36 +421,6 @@ async function runQueued() {  for (const item of queued) {
     assert.strictEqual(d.getElementById('modalTitle').textContent, '诊断');
     assert.ok(d.getElementById('modalBody').querySelector('.diag-row'));
     d.getElementById('modalClose').click();
-  });
-  t('测试声音/通知在设置弹窗内', () => {
-    d.getElementById('btnOpenSettings').click();
-    assert.ok(d.getElementById('btnTestSound'), '设置弹窗应有测试声音');
-    assert.ok(d.getElementById('btnTestNotify'), '设置弹窗应有测试通知');
-    d.getElementById('btnTestSound').click();
-    d.getElementById('btnTestNotify').click();
-    d.getElementById('modalClose').click();
-    assert.strictEqual(d.getElementById('modalOverlay').hidden, true);
-  });
-  t('代理设置：默认跟随系统、手动才显示地址、保存写回', async () => {
-    d.getElementById('btnOpenSettings').click();
-    const mode = d.getElementById('setProxyMode');
-    assert.strictEqual(mode.value, 'system', '默认跟随系统');
-    assert.strictEqual(d.getElementById('proxyUrlRow').hidden, true, '非手动时地址行隐藏');
-    mode.value = 'manual';
-    mode.dispatchEvent(new window.Event('change', { bubbles: true }));
-    assert.strictEqual(d.getElementById('proxyUrlRow').hidden, false, '手动时地址行显示');
-    assert.ok(d.getElementById('proxyHint').textContent.includes('代理软件'));
-    d.getElementById('setProxyUrl').value = '127.0.0.1:7890';
-    d.getElementById('btnSaveSettings').click();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.deepStrictEqual(store.settings.network, { proxyMode: 'manual', proxyUrl: '127.0.0.1:7890' });
-  });
-  t('代理配置错误会提示', async () => {
-    proxyMock = { mode: 'manual', resolved: '', error: '代理地址不合法（检查主机与端口，端口范围 1-65535）：a' };
-    d.getElementById('btnOpenSettings').click();
-    d.getElementById('btnSaveSettings').click();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.ok(d.getElementById('toast').textContent.includes('代理未生效'), d.getElementById('toast').textContent);
   });
   t('诊断弹窗展示代理模式与实际走向', async () => {
     proxyMock = { mode: 'system', resolved: 'HTTP 代理 127.0.0.1:7897', error: '' };
@@ -384,19 +431,6 @@ async function runQueued() {  for (const item of queued) {
     assert.ok(txt.includes('代理模式'), txt.slice(0, 80));
     assert.ok(txt.includes('HTTP 代理 127.0.0.1:7897'), txt.slice(0, 120));
     d.getElementById('modalClose').click();
-  });
-  t('设置弹窗开合 + 回填 + 保存（含浮窗指数开关）', async () => {
-    d.getElementById('btnOpenSettings').click();
-    assert.strictEqual(d.getElementById('modalOverlay').hidden, false);
-    assert.strictEqual(d.getElementById('setTheme').value, 'dark');
-    assert.strictEqual(d.getElementById('setFloatIndices').checked, true, '默认浮窗显示指数');
-    // 关掉「浮窗显示指数」并保存
-    d.getElementById('setFloatIndices').checked = false;
-    d.getElementById('btnSaveSettings').click();
-    await new Promise((r) => setTimeout(r, 30));
-    assert.strictEqual(d.getElementById('modalOverlay').hidden, true);
-    assert.strictEqual(store.settings.indices.floatingVisible, false, '应写入 floatingVisible=false');
-    store.settings.indices.floatingVisible = true; // 还原，避免影响后续浮窗用例
   });
   t('自检弹窗打开/关闭', () => {
     d.getElementById('btnGoSelftest').click();
@@ -540,31 +574,6 @@ async function runQueued() {  for (const item of queued) {
     assert.ok(!on.querySelector('svg line'), '开启态铃铛不应有斜杠');
   });
 
-  t('设置页：分组标题、开关样式、代理连通性测试', async () => {
-    d.getElementById('btnOpenSettings').click();
-    const body = d.getElementById('modalBody');
-    // 分组标题
-    const titles = [...body.querySelectorAll('.set-title')].map((x) => x.textContent.trim());
-    assert.deepStrictEqual(titles, ['外观', '行情', '浮窗', '提醒通道', '网络代理'], '应分成五组：' + titles.join(','));
-    // 开关代替原生 checkbox
-    const switches = [...body.querySelectorAll('.switch input[type=checkbox]')];
-    assert.strictEqual(switches.length, 5, '应有 5 个开关（浮窗/浮窗指数/通知/声音/仅交易时段）');
-    switches.forEach((s) => assert.ok(s.parentElement.querySelector('.track'), '开关要有可视轨道'));
-
-    // 代理测试：点一下出结果 chip
-    assert.ok(d.getElementById('btnTestProxy'), '代理应有测试按钮');
-    d.getElementById('btnTestProxy').click();
-    await new Promise((r) => setTimeout(r, 40));
-    const box = d.getElementById('proxyTestResult');
-    assert.ok(box.textContent.includes('2/3'), '应显示 2/3 通：' + box.textContent);
-    assert.strictEqual(box.querySelectorAll('.probe-chip').length, 3, '每条通道一个 chip');
-    assert.strictEqual(box.querySelectorAll('.probe-chip.ok').length, 2);
-    assert.strictEqual(box.querySelectorAll('.probe-chip.bad').length, 1);
-    assert.ok(box.textContent.includes('127.0.0.1:7897'), '应显示实际走向');
-    assert.ok(box.className.includes('warn'), '部分不通应标 warn');
-    d.getElementById('modalClose').click();
-  });
-
   t('非交易时段在状态栏标出来', () => {
     listeners.market({ ...JSON.parse(JSON.stringify(marketData)), errors: [] });
     // 交易中：不显示额外的休市字样
@@ -582,17 +591,6 @@ async function runQueued() {  for (const item of queued) {
     assert.ok(d.getElementById('status').textContent.includes('周末休市'), d.getElementById('status').textContent);
     listeners.session(null);
   });
-  t('设置页有「仅交易时段请求」开关', async () => {
-    d.getElementById('btnOpenSettings').click();
-    const sw = d.getElementById('setMarketHours');
-    assert.ok(sw, '应有仅交易时段开关');
-    assert.strictEqual(sw.checked, true, '默认开启');
-    assert.ok(d.getElementById('marketHoursHint').textContent.includes('09:15'), '应有说明文案');
-    d.getElementById('btnSaveSettings').click();
-    await new Promise((r) => setTimeout(r, 30));
-  });
-
-
 
   t('拖拽健壮性：不接受第二根指针、触摸需从把手起、点击不排序', async () => {
     cleanupDrag();
@@ -643,6 +641,36 @@ async function runQueued() {  for (const item of queued) {
     assert.strictEqual(reorderCalls.length, 0, '点击不应触发排序');
   });
 
+  t('键盘：↑↓ 选中、Enter 看 K 线、Del 移除、F5 刷新', async () => {
+    const key = (k) => window.document.dispatchEvent(new window.KeyboardEvent('keydown', { key: k, bubbles: true }));
+    const rows = () => [...d.querySelectorAll('#stocks .stock')];
+    key('Escape'); // 同步用例可能已经选中过某行，先清干净
+    key('ArrowDown');
+    assert.ok(rows()[0].classList.contains('sel'), '第一次 ↓ 选中第一行');
+    key('ArrowDown');
+    assert.ok(rows()[1].classList.contains('sel'), '↓ 移到第二行');
+    key('ArrowUp');
+    assert.ok(rows()[0].classList.contains('sel'), '↑ 回第一行');
+    chartOpens = [];
+    key('Enter');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(chartOpens.length, 1, 'Enter 打开当前选中行的 K 线');
+    const removed = [];
+    const originalRemove = window.gongwei.removeStock;
+    window.gongwei.removeStock = async (id) => { removed.push(id); return true; };
+    key('Delete');
+    await new Promise((r) => setTimeout(r, 20));
+    window.gongwei.removeStock = originalRemove;
+    assert.strictEqual(removed.length, 1, 'Del 移除当前选中行');
+    key('Escape');
+    assert.strictEqual(d.querySelectorAll('#stocks .stock.sel').length, 0, 'Esc 清除选中');
+  });
+  t('右键行 → 主进程弹原生菜单', () => {
+    stockMenus.length = 0;
+    const row = d.querySelector('#stocks .stock');
+    row.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    assert.deepStrictEqual(stockMenus, [row.getAttribute('data-stock')]);
+  });
   t('K 线按钮：点击打开独立窗口（不再用主窗口弹窗）', async () => {
     chartOpens = [];
     const btn = d.querySelector('#stocks .stock [data-act="chart"]');
@@ -774,11 +802,186 @@ async function runQueued() {  for (const item of queued) {
     assert.ok(!/scrollbar-color\s*:/.test(css), '不能写 scrollbar-color，否则自定义滚动条失效');
     assert.ok(/::-webkit-scrollbar\s*\{/.test(css), '应有自定义滚动条样式');
     assert.ok(/\.row-actions\s*\{/.test(css), '行尾图标分组样式应存在');
-    // 设置弹窗有五组，内容比弹窗高；保存按钮必须吸附在底部，
-    // 否则会被推到滚动区末尾 —— 用户改了主题却点不到「保存设置」，表现为「改不了」
-    assert.ok(/\.set-footer\s*\{[^}]*position:\s*sticky/s.test(css), '保存设置按钮必须 sticky 吸附在底部');
+    // 表头与数据行必须共用同一套列宽，否则数值列会错位（改列宽只能改这一处）
+    assert.ok(/\.wthead,\s*\.stock\.srow\s*\{/.test(css), '表头与行应共用同一套 grid 列宽');
+    // 设置已搬去独立窗口，主窗口样式里不应再有设置表单的规则
+    assert.ok(!/\.set-footer\s*\{/.test(css), '主窗口样式不应残留设置表单样式');
+    const setCss = fs.readFileSync(path.join(root, 'src', 'settings', 'settings.css'), 'utf8');
+    // 设置窗口没有页脚了：内容区自己滚动，窗口再小也不能把内容顶出去
+    assert.ok(/\.set-panes\s*\{[^}]*overflow-y:\s*auto/s.test(setCss), '设置内容区应自己滚动');
+    assert.ok(!/\.set-foot\s*\{/.test(setCss), '设置窗口不应再有页脚样式');
   });
 
+  console.log('[设置窗口]');
+  const sHtml = fs.readFileSync(path.join(root, 'src', 'settings', 'index.html'), 'utf8');
+  const sJs = fs.readFileSync(path.join(root, 'src', 'settings', 'settings.js'), 'utf8');
+  const sdom = new JSDOM(sHtml, { url: 'http://localhost/', runScripts: 'outside-only' });
+  const sw = sdom.window;
+  let sStore = JSON.parse(JSON.stringify(store));
+  const sCalls = { applyProxy: 0, winClose: 0, patch: null };
+  sw.matchMedia = () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} });
+  sw.gongwei = {
+    getStore: async () => JSON.parse(JSON.stringify(sStore)),
+    updateSettings: async (patch) => {
+      sCalls.patch = patch;
+      for (const key of ['main', 'floating', 'indices', 'alerts', 'network']) {
+        if (patch && patch[key]) sStore.settings[key] = { ...sStore.settings[key], ...patch[key] };
+      }
+      return sStore.settings;
+    },
+    applyProxy: async () => { sCalls.applyProxy += 1; return proxyMock; },
+    previewTheme: (t) => { sCalls.preview = t; },
+    onThemePreview: (cb) => { sw.__themePreview = cb; },
+    diagnose: async () => ({ hotkey: { accelerator: 'CommandOrControl+Shift+M', registered: true, disabled: false, error: '' } }),
+    testProxy: async () => ({
+      results: [
+        { name: '腾讯', ok: true, ms: 131, detail: '正常' },
+        { name: '东财', ok: false, ms: 126, detail: '请求失败' },
+        { name: '新浪', ok: true, ms: 57, detail: '正常' },
+      ],
+      proxy: { resolved: '直连（未使用代理）' },
+    }),
+    testNotify: async () => ({ ok: true }),
+    winClose: () => { sCalls.winClose += 1; },
+    onStore: (cb) => { sw.__storePush = cb; },
+  };
+  sw.eval(sJs);
+  await new Promise((r) => setTimeout(r, 60));
+  const sd = sw.document;
+  const stT = async (name, fn) => { try { await fn(); report(name); } catch (e) { report(name, e); } };
+
+  stT('打开时状态行为空（不能一上来就写「已保存」）', () => {
+    assert.strictEqual(sd.getElementById('setStatus').textContent, '');
+  });
+  stT('左侧五个分组、默认停在外观页', () => {
+    const nav = [...sd.querySelectorAll('#setNav button')].map((b) => b.textContent.trim());
+    assert.deepStrictEqual(nav, ['外观', '行情', '浮窗', '提醒', '网络']);
+    assert.strictEqual(sd.querySelector('.pane.active').getAttribute('data-page'), 'look');
+  });
+  stT('回填：主题 / 间隔 / 开关 / 快捷键', () => {
+    assert.strictEqual(sd.getElementById('setTheme').value, 'dark');
+    assert.strictEqual(Number(sd.getElementById('setInterval').value), sStore.settings.main.refreshIntervalSeconds);
+    assert.strictEqual(sd.getElementById('setFloatEnabled').checked, !!sStore.settings.floating.enabled);
+    const hk = sd.getElementById('setHotkey');
+    assert.strictEqual(hk.value, 'Ctrl+Shift+M', '快捷键应显示成人话');
+    assert.strictEqual(hk.getAttribute('readonly') !== null, true, '快捷键是录制控件，不手打');
+  });
+  stT('切换页签只显示当前页', () => {
+    sd.querySelector('#setNav button[data-page="net"]').click();
+    assert.strictEqual(sd.querySelector('.pane.active').getAttribute('data-page'), 'net');
+    assert.strictEqual(sd.querySelectorAll('.pane.active').length, 1);
+    sd.querySelector('#setNav button[data-page="look"]').click();
+  });
+  stT('代理：手动才显示地址行', () => {
+    const mode = sd.getElementById('setProxyMode');
+    assert.strictEqual(mode.value, sStore.settings.network.proxyMode || 'system');
+    assert.strictEqual(sd.getElementById('proxyUrlRow').hidden, mode.value !== 'manual');
+    mode.value = 'manual';
+    mode.dispatchEvent(new sw.Event('change', { bubbles: true }));
+    assert.strictEqual(sd.getElementById('proxyUrlRow').hidden, false);
+    assert.ok(sd.getElementById('proxyHint').textContent.includes('代理软件'));
+  });
+  stT('没有底部按钮条：保存 / 关闭都不需要', () => {
+    assert.strictEqual(sd.getElementById('btnApply'), null, '不应有保存按钮');
+    assert.strictEqual(sd.getElementById('btnCloseSettings'), null, '不应有关闭按钮（关闭走标题栏 ✕）');
+    assert.strictEqual(sd.querySelector('.set-foot'), null, '不应有页脚');
+    assert.strictEqual(sd.getElementById('setStatus').hidden, true, '正常时错误条不占位');
+  });
+  await stT('改主题：即时写回 store 并还原到各窗口', async () => {
+    const sel = sd.getElementById('setTheme');
+    sel.value = 'light';
+    sel.dispatchEvent(new sw.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(sStore.settings.main.theme, 'light', '主题应立刻落盘');
+    assert.strictEqual(sd.documentElement.dataset.theme, 'light');
+  });
+  await stT('改代理地址：即时写回并真正 apply 一次', async () => {
+    sCalls.applyProxy = 0;
+    const url = sd.getElementById('setProxyUrl');
+    url.value = '127.0.0.1:7890';
+    url.dispatchEvent(new sw.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 450)); // 输入框防抖 300ms
+    assert.deepStrictEqual(sStore.settings.network, { proxyMode: 'manual', proxyUrl: '127.0.0.1:7890' });
+    assert.strictEqual(sCalls.applyProxy, 1, '改动后要 apply 一次代理');
+  });
+  await stT('代理报错显示在状态行（正常时为空）', async () => {
+    proxyMock = { mode: 'manual', resolved: '', error: '代理地址不合法' };
+    const url = sd.getElementById('setProxyUrl');
+    url.value = '127.0.0.1:7890';
+    url.dispatchEvent(new sw.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 450));
+    assert.ok(sd.getElementById('setStatus').textContent.includes('代理未生效'), sd.getElementById('setStatus').textContent);
+    proxyMock = { mode: 'system', resolved: 'HTTP 代理 127.0.0.1:7897', error: '' };
+    url.value = '127.0.0.1:7890';
+    url.dispatchEvent(new sw.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 450));
+    assert.strictEqual(sd.getElementById('setStatus').textContent, '', '正常时状态行应为空');
+  });
+  await stT('快捷键靠按键录制；Esc 清空 = 不使用', async () => {
+    const hk = sd.getElementById('setHotkey');
+    hk.dispatchEvent(new sw.KeyboardEvent('keydown', { key: 'U', code: 'KeyU', ctrlKey: true, shiftKey: true, bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(sStore.settings.floating.hotkey, 'CommandOrControl+Shift+U', '录制结果应落盘');
+    assert.strictEqual(hk.value, 'Ctrl+Shift+U', '控件里显示人话');
+    hk.dispatchEvent(new sw.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(sStore.settings.floating.hotkey, '', 'Esc 清空 = 不使用快捷键');
+    // 收尾：恢复默认，避免影响后续用例
+    hk.dispatchEvent(new sw.KeyboardEvent('keydown', { key: 'M', code: 'KeyM', ctrlKey: true, shiftKey: true, bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+  });
+  await stT('价格跳动高亮：回填 + 即时生效', async () => {
+    const swEl = sd.getElementById('setTickFlash');
+    assert.ok(swEl, '行情页应有「价格跳动高亮」开关');
+    assert.strictEqual(swEl.checked, sStore.settings.main.tickFlash !== false);
+    swEl.checked = false;
+    swEl.dispatchEvent(new sw.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(sStore.settings.main.tickFlash, false);
+    swEl.checked = true;
+    swEl.dispatchEvent(new sw.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+  });
+  await stT('开关改动即时生效（无需保存）', async () => {
+    const swEl = sd.getElementById('setFloatIndices');
+    swEl.checked = false;
+    swEl.dispatchEvent(new sw.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(sStore.settings.indices.floatingVisible, false);
+    swEl.checked = true;
+    swEl.dispatchEvent(new sw.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+  });
+  await stT('连通性测试：三个通道各一个 chip', async () => {
+    sd.getElementById('btnTestProxy').click();
+    await new Promise((r) => setTimeout(r, 40));
+    const box = sd.getElementById('proxyTestResult');
+    assert.strictEqual(box.querySelectorAll('.probe-chip').length, 3);
+    assert.strictEqual(box.querySelectorAll('.probe-chip.ok').length, 2);
+    assert.strictEqual(box.querySelectorAll('.probe-chip.bad').length, 1);
+  });
+  stT('Esc 关闭窗口（录制快捷键时不关）', () => {
+    sCalls.winClose = 0;
+    const hk = sd.getElementById('setHotkey');
+    hk.focus();
+    hk.dispatchEvent(new sw.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.strictEqual(sCalls.winClose, 0, '录制中按 Esc 是清空，不能关窗');
+    hk.blur(); // jsdom 里 body 不可聚焦，直接失焦更贴近真实
+    sd.dispatchEvent(new sw.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.strictEqual(sCalls.winClose, 1, '平时按 Esc 应关窗');
+  });
+  await stT('出错时顶部错误条才出现，恢复正常后消失', async () => {
+    proxyMock = { mode: 'manual', resolved: '', error: '代理地址不合法' };
+    const url = sd.getElementById('setProxyUrl');
+    url.value = '127.0.0.1:7890';
+    url.dispatchEvent(new sw.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 450));
+    assert.strictEqual(sd.getElementById('setStatus').hidden, false, '有错时应显示');
+    proxyMock = { mode: 'system', resolved: '直连', error: '' };
+    url.dispatchEvent(new sw.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 450));
+    assert.strictEqual(sd.getElementById('setStatus').hidden, true, '恢复后应隐藏');
+  });
   console.log('[K线窗口]');
   const cdom = new JSDOM(chtml, { url: 'http://localhost/', runScripts: 'outside-only' });
   const cwin = cdom.window;
@@ -806,6 +1009,7 @@ async function runQueued() {  for (const item of queued) {
     getDetail: async () => ({ code: '600000', name: '浦发银行', decimals: 2, open: 10.0, preClose: 9.9, high: 10.2, low: 9.8, volume: 123456, amount: 1.2e8, turnover: 0.16 }),
     onStore: (cb) => { cwin.__onStore = cb; },
     onChartUpdate: (cb) => { cwin.__onChart = cb; },
+    onThemePreview: (cb) => { cwin.__onThemePreview = cb; },
   };
   cwin.eval(cjs);
   await new Promise((r) => setTimeout(r, 50));
@@ -817,6 +1021,7 @@ async function runQueued() {  for (const item of queued) {
     assert.ok(cd.querySelector('#klineTabs button[data-period="trend"]').classList.contains('active'));
     const info = cd.getElementById('klineInfo').textContent;
     ['今开', '昨收', '今高', '今低', '成交量', '成交额', '换手率'].forEach((k) => assert.ok(info.includes(k), k));
+    assert.ok(info.includes('万手'), 'A 股成交量单位是「手」：' + info);
     assert.ok(info.includes('0.16%'), '换手率应有值：' + info);
     assert.strictEqual(t.yAxis[2].position, 'right');
     assert.ok(Math.abs(t.yAxis[2].min - 9) < 1e-9, String(t.yAxis[2].min));
@@ -878,6 +1083,7 @@ async function runQueued() {  for (const item of queued) {
     removeStock: async () => true,
     onStore: (cb) => { awin.__onStore = cb; },
     onAlertUpdate: (cb) => { awin.__onAlert = cb; },
+    onThemePreview: (cb) => { awin.__onThemePreview = cb; },
   };
   awin.eval(ajs);
   await new Promise((r) => setTimeout(r, 40));

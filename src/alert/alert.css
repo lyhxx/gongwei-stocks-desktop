@@ -1,49 +1,51 @@
-/* 工位看盘 - 价格提醒独立窗口样式（主题变量见 ../shared/theme.css） */
-
-/* 窗口外壳由 shared/chrome.css 提供，这里只管提醒条件表单 */
-
+/* 工位看盘 - 价格提醒独立窗口样式（主题变量见 ../shared/theme.css）
+ *
+ * 与主窗口同一套观感：平铺 + 发丝线，不套圆角卡片。
+ */
 .alert-title {
-  font-size: 12.5px; font-weight: 700; color: var(--text);
+  font-size: 12px; font-weight: 600; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .head-label { color: var(--muted); font-size: 11px; }
 
-/* ---------- 主体：条件卡片 ---------- */
+/* ---------- 主体：条件分组 ---------- */
 .body {
   flex: 1; min-height: 0; overflow-y: auto;
-  padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+  display: flex; flex-direction: column;
+  padding: 0;
 }
 .card {
-  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-  padding: 9px 12px;
+  background: transparent;
+  border-bottom: 1px solid var(--line-soft);
+  padding: 10px 12px 12px;
 }
 .card h3 {
-  margin: 0 0 9px; font-size: 11px; font-weight: 700; color: var(--accent);
-  letter-spacing: .5px; display: flex; align-items: center; gap: 6px;
+  margin: 0 0 8px; font-size: 11px; font-weight: 600;
+  color: var(--muted); letter-spacing: .3px;
 }
-.card h3::before { content: ""; width: 3px; height: 11px; border-radius: 2px; background: var(--accent); }
 .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); }
-.switchrow { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text); min-height: 28px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.switchrow { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text); min-height: 26px; }
 
 /* 输入框 / 单位 */
-.unit { display: inline-flex; align-items: center; gap: 4px; }
+.unit { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .unit i { font-style: normal; color: var(--muted); font-size: 11px; }
 input[type=number] {
-  width: 100%; height: 27px; padding: 0 9px; font-size: 12.5px;
+  width: 100%; height: 24px; padding: 0 8px; font-size: 12px;
   font-family: var(--font-num);
-  color: var(--text); background: var(--panel-2);
-  border: 1px solid var(--line); border-radius: 7px;
+  color: var(--text); background: var(--field);
+  border: 1px solid var(--line); border-radius: 3px;
   text-align: right; font-variant-numeric: tabular-nums;
 }
-input[type=number]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+input[type=number]:focus { outline: 1px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
 
-/* ---------- 底部按钮 ---------- */
+/* ---------- 底部按钮条 ---------- */
 .foot {
   flex: none; display: flex; align-items: center; gap: 8px;
-  padding: 10px 14px; background: var(--panel); border-top: 1px solid var(--line);
+  height: 42px; padding: 0 12px;
+  background: var(--panel-2); border-top: 1px solid var(--line);
 }
-.foot button { height: 30px; padding: 0 14px; }
+.foot button { height: 24px; padding: 0 12px; min-width: 64px; }
 .foot button.danger { background: none; }
-.foot button.danger:hover { background: var(--up-soft); }
-.status { margin-left: auto; color: var(--muted); font-size: 11.5px; }
+.foot button.danger:hover { background: var(--up-soft); border-color: var(--up); }
+.status { margin-left: auto; color: var(--dim); font-size: 11px; }

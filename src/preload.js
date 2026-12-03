@@ -30,6 +30,12 @@ contextBridge.exposeInMainWorld('gongwei', {
   getKline: (stock, period, limit) => ipcRenderer.invoke('kline:get', { stock, period, limit }),
   getTrends: (stock) => ipcRenderer.invoke('trends:get', stock),
   getDetail: (stock) => ipcRenderer.invoke('detail:get', stock),
+  openSettings: () => ipcRenderer.invoke('settings:open'),
+  // 设置窗口里改主题时先「预览」到所有窗口（不落盘），关窗口/保存时由主进程清掉
+  previewTheme: (theme) => ipcRenderer.send('settings:preview-theme', theme),
+  onThemePreview: (cb) => ipcRenderer.on('ui:theme-preview', (_e, d) => cb(d && d.theme)),
+  stockMenu: (id) => ipcRenderer.invoke('stock:menu', id),
+  indexMenu: (id) => ipcRenderer.invoke('index:menu', id),
   openChart: (stock) => ipcRenderer.invoke('chart:open', stock),
   getChartStock: () => ipcRenderer.invoke('chart:stock'),
   onChartUpdate: (cb) => ipcRenderer.on('chart:update', (_e, stock) => cb(stock)),
@@ -38,7 +44,6 @@ contextBridge.exposeInMainWorld('gongwei', {
   onAlertUpdate: (cb) => ipcRenderer.on('alert:update', (_e, stock) => cb(stock)),
   onMarket: (cb) => ipcRenderer.on('market:update', (_e, data) => cb(data)),
   onSession: (cb) => ipcRenderer.on('session:update', (_e, data) => cb(data)),
-  onOpenSettings: (cb) => ipcRenderer.on('ui:open-settings', () => cb()),
   onStore: (cb) => ipcRenderer.on('store:changed', (_e, data) => cb(data)),
   onAlert: (cb) => ipcRenderer.on('alert:trigger', (_e, data) => cb(data)),
 
